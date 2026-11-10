@@ -1,0 +1,128 @@
+# OCRsaai settings. Paths are inside the containers: /data is DATA_ROOT from .env.
+#
+# paths      cache/pages holds the rendered pages, state.db the page states, out/hf the Parquet files
+#            waiting for upload, gold the hand-checked pages for the bakeoff.
+# ingest     Pages are rendered at 200 DPI. A page is a duplicate when its perceptual hash is within
+#            dedup_hamming bits of an earlier page and less than dedup_max_pixel_diff of its pixels
+#            differ (the hash alone matched two different pages, 52 and 79).
+# detect     The anchor detector gives the line boxes everyone votes on. Boxes from the coverage
+#            detector that are less than min_coverage covered by anchor lines are voted on too.
+#            The layout model gives paragraphs and reading order. paddle_kwargs goes to every
+#            Paddle model (for CPU tests: {enable_mkldnn: false}).
+# crop       pad is the number of pixels kept around each line. Crops shorter than vlm_min_height
+#            are scaled up before they are sent to a model.
+# voters     Three vision-language models served by vLLM, one at a time on the GPU. Every box is
+#            sent to all three. A uses the prompt from its model card. B (AIN-7B) and C (Qwen3.5-9B)
+#            were picked after testing models on all 2,471 lines of the first PDF; both are loaded
+#            in FP8 to fit in 16 GB. Qwen and Nuqta run with thinking turned off.
+# vlm        server_wait_s is long because the first start downloads the model.
+# vote       Tashkeel and punctuation must match exactly. Tatweel and invisible marks are removed and
+#            presentation forms become base letters. An answer longer than max_len_ratio times A's
+#            is treated as a hallucination. One failed box drops the whole page.
+# blank_pages  keep = pages where neither detector finds text are saved with no lines.
+# split      by hash(image_id) % 100.
+# qa         push is blocked until sample_lines lines are checked and precision is at least min_precision.
+# bakeoff    ppocr is the PP-OCRv5 baseline (./ocr.sh bakeoff run --voter ppocr). Voters A, B and C are
+#            always included. Extra models go under candidates with the same fields as a voter and
+#            are served on port 8004 by the candidate service, for example:
+#              - name: my_model
+#                type: vllm
+#                model: <hf-org>/<model-id>
+#                served_name: candidate
+#                base_url: http://127.0.0.1:8004/v1
+#                prompt: "Extract the text content from this image."
+#                concurrency: 32
+
+pipeline_version: "0.1.0"
+
+paths:
+  data_root: /data
+  cache_pages: /data/cache/pages
+  state_db: /data/state.db
+  out_dir: /data/out/hf
+  reports: /data/reports
+  gold: /data/gold
+
+ingest:
+  render_dpi: 200
+  jpeg_quality: 95
+  dedup_hamming: 4
+  dedup_max_pixel_diff: 0.01
+  extensions: [.pdf, .jpg, .jpeg, .png, .tif, .tiff, .webp, .bmp]
+
+batch_pages: 5000
+
+detect:
+  device: "gpu:0"
+  anchor_model: PP-OCRv5_server_det
+  coverage_model: PP-OCRv5_mobile_det
+  layout_model: PP-DocLayout_plus-L
+  min_coverage: 0.5
+  det_batch: 4
+  paddle_kwargs: {}
+
+crop:
+  pad: 4
+  vlm_min_height: 64
+
+voters:
+  A:
+    type: vllm
+    model: SalahALHaismawi/Nuqta-Arabic-OCR-4B
+    served_name: nuqta
+    base_url: http://127.0.0.1:8001/v1
+    prompt: "Transcribe the Arabic text in this image exactly as written. Include only the diacritics (tashkeel) that are visible in the image."
+    extra_body: {chat_template_kwargs: {enable_thinking: false}}
+    concurrency: 32
+  B:
+    type: vllm
+    model: MBZUAI/AIN
+    served_name: ain
+    base_url: http://127.0.0.1:8002/v1
+    prompt: "Transcribe the text in this image exactly as written, including diacritics and punctuation. Output only the text. If there is no text, output nothing."
+    concurrency: 32
+  C:
+    type: vllm
+    model: Qwen/Qwen3.5-9B
+    served_name: qwen35
+    base_url: http://127.0.0.1:8003/v1
+    prompt: "Transcribe the text in this image exactly as written, including diacritics and punctuation. Output only the text. If there is no text, output nothing."
+    extra_body: {chat_template_kwargs: {enable_thinking: false}}
+    concurrency: 32
+
+vlm:
+  request_timeout_s: 120
+  retries: 3
+  server_wait_s: 2400
+  max_consecutive_errors: 50
+
+vote:
+  keep_tashkeel: true
+  strict_punct: true
+  strip_tatweel: true
+  presentation_forms_to_base: true
+  strip_invisible: true
+  max_len_ratio: 3.0
+
+blank_pages: keep
+
+split:
+  train: 98
+  validation: 1
+  test: 1
+
+output:
+  repo_id: Taifalmezani/L_R_OCR
+  private: true
+  rows_per_file: 500
+
+qa:
+  sample_lines: 300
+  min_precision: 0.995
+  port: 7860
+
+bakeoff:
+  ppocr:
+    models: [arabic_PP-OCRv5_mobile_rec, en_PP-OCRv5_mobile_rec]
+    batch: 32
+  candidates: []

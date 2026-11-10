@@ -1,0 +1,90 @@
+# Services: core (CPU tools), paddle (GPU, pass 1) and one vLLM server per model:
+#   nuqta      voter A, port 8001
+#   ain        voter B, port 8002 (FP8 at load time to fit in 16 GB)
+#   qwen35     voter C, port 8003 (FP8 at load time to fit in 16 GB)
+#   candidate  bakeoff model on port 8004, set by ./ocr.sh bakeoff-serve <hf model id>
+# --max-num-seqs 32 keeps CUDA graph capture inside GPU memory.
+# All services use host networking; the QA page is on 127.0.0.1:7860.
+# DATA_ROOT from .env is mounted at /data in every container.
+
+name: ocrsaai
+
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+x-common: &common
+  user: "${HOST_UID:?run via ./ocr.sh}:${HOST_GID:?run via ./ocr.sh}"
+  network_mode: host
+  ipc: host
+  volumes:
+    - ./:/app:ro
+    - ${DATA_ROOT:?set DATA_ROOT in .env}:/data
+  environment: &env
+    OCR_CONFIG: /app/config.yaml
+    HOME: /data/home
+    HF_HOME: /data/hf
+    XDG_CACHE_HOME: /data/home/.cache
+
+x-vllm: &vllm
+  <<: [*common, *gpu]
+  image: vllm/vllm-openai:v0.32.0
+  entrypoint: ["vllm", "serve"]
+  environment:
+    <<: *env
+    VLLM_CACHE_ROOT: /data/home/.cache/vllm
+    TRITON_CACHE_DIR: /data/home/.cache/triton
+
+services:
+  core:
+    <<: *common
+    build: {context: ., dockerfile: docker/core.Dockerfile}
+    image: ocrsaai-core:0.1.0
+    env_file: [.env]
+    profiles: [tools]
+
+  paddle:
+    <<: [*common, *gpu]
+    build: {context: ., dockerfile: docker/paddle.Dockerfile}
+    image: ocrsaai-paddle:0.1.0
+    environment:
+      <<: *env
+      PADDLE_PDX_CACHE_HOME: /data/models/paddlex
+    profiles: [tools]
+
+  nuqta:
+    <<: *vllm
+    command: ["SalahALHaismawi/Nuqta-Arabic-OCR-4B", "--served-model-name", "nuqta",
+              "--host", "127.0.0.1", "--port", "8001",
+              "--gpu-memory-utilization", "0.85", "--max-model-len", "4096", "--max-num-seqs", "32",
+              "--limit-mm-per-prompt", '{"image": 1, "video": 0}']
+    profiles: [nuqta]
+
+  ain:
+    <<: *vllm
+    command: ["MBZUAI/AIN", "--served-model-name", "ain", "--quantization", "fp8",
+              "--host", "127.0.0.1", "--port", "8002",
+              "--gpu-memory-utilization", "0.88", "--max-model-len", "4096", "--max-num-seqs", "32",
+              "--limit-mm-per-prompt", '{"image": 1, "video": 0}']
+    profiles: [ain]
+
+  qwen35:
+    <<: *vllm
+    command: ["Qwen/Qwen3.5-9B", "--served-model-name", "qwen35", "--quantization", "fp8",
+              "--host", "127.0.0.1", "--port", "8003",
+              "--gpu-memory-utilization", "0.88", "--max-model-len", "4096", "--max-num-seqs", "32",
+              "--limit-mm-per-prompt", '{"image": 1, "video": 0}']
+    profiles: [qwen35]
+
+  candidate:
+    <<: *vllm
+    command: ["${VLLM_CANDIDATE:-none}", "--served-model-name", "candidate", "--trust-remote-code",
+              "--host", "127.0.0.1", "--port", "8004",
+              "--gpu-memory-utilization", "0.88", "--max-model-len", "4096", "--max-num-seqs", "32",
+              "--limit-mm-per-prompt", '{"image": 1}']
+    profiles: [candidate]

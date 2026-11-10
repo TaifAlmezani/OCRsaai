@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+docs/_print_report.html
+*.parquet.tmp
