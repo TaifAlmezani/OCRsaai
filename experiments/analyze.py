@@ -13,6 +13,10 @@ because it is a smaller copy of Nuqta-4B.
   unanimous             3-model combinations where all three must agree (experiment 3)
   majority              A = AIN-7B, B = Nuqta-4B, every other model as C (experiment 5)
   majority-detail <C>   line outcomes, passing pages and failed boxes per page for one C
+  yaa <C> [<C> ...]     lines where AIN-7B and Nuqta-4B differ only in ي/ى, and which side C takes
+  differs <C>           lines where AIN-7B and Nuqta-4B agree but C reads something else, by kind
+  screen                models in reports/screen/ (read_openrouter.py --sample) against Nuqta-4B
+                        and AIN-7B, on the sampled boxes only; null answers count as missing
 
 Majority rule per box: if A and B agree the box passes; otherwise it passes if C agrees with
 either of them; otherwise it fails. A page passes only if all its boxes pass.
@@ -24,6 +28,7 @@ import json
 import re
 import sqlite3
 import sys
+import unicodedata
 from pathlib import Path
 
 from ocrsaai.config import load
@@ -155,8 +160,68 @@ def majority_detail(d: Data, args) -> None:
     print("Failed boxes per page (failed boxes: pages):", dict(sorted(fails.items())))
 
 
+def yaa(d: Data, args) -> None:
+    a, b = d.read["ain"], d.read["nuqta4b"]
+    keys = [k for k in d.keys if not same(a[k], b[k]) and a[k].replace("ى", "ي") == b[k].replace("ى", "ي")]
+    more_ain = sum(a[k].count("ى") > b[k].count("ى") for k in keys)
+    print(f"AIN and Nuqta differ only in ي/ى: {len(keys)} lines; AIN has more ى on {more_ain}")
+    print("| C | C = AIN | C = Nuqta | C = neither | Passing pages (majority) that hold a C = AIN line |")
+    print("|---|---|---|---|---|")
+    for c in args or ["qwen35_9b"]:
+        z = d.read[c]
+        ca, cb = sum(same(z[k], a[k]) for k in keys), sum(same(z[k], b[k]) for k in keys)
+        out = d.majority("ain", "nuqta4b", c)
+        by_page = collections.defaultdict(list)
+        for k, v in out.items():
+            by_page[k.split("|")[0]].append(k)
+        passing = [p for p, ks in by_page.items() if all(out[k] != "fail" for k in ks)]
+        hit = sorted(int(d.page_no[p]) for p in passing
+                     if any(k in keys and same(z[k], a[k]) for k in by_page[p]))
+        print(f"| {c} | {ca} | {cb} | {len(keys) - ca - cb} | {len(hit)} of {len(passing)} {hit} |")
+
+
+def differs(d: Data, args) -> None:
+    c = args[0] if args else "argon"
+    a, b, z = d.read["ain"], d.read["nuqta4b"], d.read[c]
+    keys = [k for k in d.keys if same(a[k], b[k]) and not same(z[k], a[k])]
+    harakat = re.compile(r"[ً-ْ]")
+    kinds = collections.Counter()
+    for k in keys:
+        x, y = a[k], z[k]
+        if not has_text(x) or not has_text(y):
+            kinds["text vs. no text"] += 1
+        elif unicodedata.normalize("NFKC", x) == unicodedata.normalize("NFKC", y):
+            kinds["superscript digits or other look-alike forms"] += 1
+        elif x.replace(" ", "") == y.replace(" ", ""):
+            kinds["spacing only"] += 1
+        elif x.replace("ى", "ي") == y.replace("ى", "ي"):
+            kinds["ي/ى only"] += 1
+        elif harakat.sub("", x) == harakat.sub("", y):
+            kinds["tashkeel only"] += 1
+        elif re.sub(r"[^\w\s]", "", x) == re.sub(r"[^\w\s]", "", y):
+            kinds["punctuation or symbols only"] += 1
+        else:
+            kinds["different letters or words"] += 1
+    print(f"AIN = Nuqta but {c} differs: {len(keys)} lines")
+    for kind, n in kinds.most_common():
+        print(f"| {kind} | {n} |")
+
+
+def screen(d: Data, _args) -> None:
+    vc = load()["vote"]
+    print("| Model | Boxes answered | = Nuqta-4B | = AIN-7B |")
+    print("|---|---|---|---|")
+    for f in sorted((Path(load()["paths"]["reports"]) / "screen").glob("diag_*.json")):
+        raw = json.loads(f.read_text(encoding="utf-8"))
+        got = {k: normalize(clean(f.stem[5:], v), vc) for k, v in raw.items() if v is not None}
+        nu = sum(same(v, d.read["nuqta4b"][k]) for k, v in got.items())
+        ai = sum(same(v, d.read["ain"][k]) for k, v in got.items())
+        print(f"| {f.stem[5:]} | {len(got)} / {len(raw)} | {nu} | {ai} |")
+
+
 COMMANDS = {"agreement": agreement, "matrix": matrix, "unanimous": unanimous,
-            "majority": majority, "majority-detail": majority_detail}
+            "majority": majority, "majority-detail": majority_detail, "yaa": yaa, "differs": differs,
+            "screen": screen}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
