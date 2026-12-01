@@ -3,9 +3,12 @@ a table-structure model (SLANeXt, wired or wireless as a table classifier decide
 
   docker compose run --rm -T paddle python -m ocrsaai.tables.tsr batch1 [--redo]
 
-Orientation: PP-LCNet_x1_0_doc_ori on the crop; when it says 90, 180 or 270 with score >= 0.8, the crop is
-turned upright and saved as crops/<id>_up.png, and tables.rotation / tables.crop are updated (the original
-crop stays). Sources stored: "orient" and "tsr". SLANeXt writes cells left to right; vote.py mirrors it for
+Orientation: on born-digital pages the direction of the PDF glyphs (crops.py, source "pdf_orient") decides.
+Otherwise PP-LCNet_x1_0_doc_ori on the crop; when it says 90 or 270 with score >= 0.8, the crop is turned
+upright and saved as crops/<id>_up.png, and tables.rotation / tables.crop are updated (the original crop stays).
+Its 180 answer is ignored unless --allow-180: in batch 1 it turned 34 upright Arabic tables upside down
+(29 born-digital, checked against the PDF glyphs, and 5 scans, checked by eye), and Nuqta/AIN then read
+upside-down cells. Sources stored: "orient" and "tsr". SLANeXt writes cells left to right; vote.py mirrors it for
 right-to-left tables.
 """
 from __future__ import annotations
@@ -33,6 +36,7 @@ def main() -> None:
     ap.add_argument("--redo", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--device", default="gpu:0")
+    ap.add_argument("--allow-180", action="store_true", help="apply the model's 180 degree answer on scans")
     a = ap.parse_args()
     from paddleocr import DocImgOrientationClassification, TableClassification, TableStructureRecognition
     bd = batch_dir(a.batch)
@@ -52,6 +56,14 @@ def main() -> None:
             img = cv2.imread(src)
             o = res_dict(list(ori.predict(img))[0])
             lab, sc = str(o["label_names"][0]), float(o["scores"][0])
+            model_lab = lab
+            po = db.get(t["id"], "pdf_orient")
+            if po and po["ok"]:
+                lab, sc, why = po["data"]["label"], 1.0, "pdf"
+            elif lab == "180" and not a.allow_180:
+                lab, why = "0", "model said 180 (never trusted alone: 34 of 34 were wrong in batch 1)"
+            else:
+                why = "model"
             rot = 0
             if lab in ROT and sc >= 0.8:
                 img = cv2.rotate(img, ROT[lab])
@@ -61,7 +73,7 @@ def main() -> None:
                 db.set_table(t["id"], rotation=rot, crop=up)
             elif t["rotation"]:
                 db.set_table(t["id"], rotation=0, crop=src)
-            db.put(t["id"], "orient", True, {"label": lab, "score": sc, "applied": rot})
+            db.put(t["id"], "orient", True, {"label": lab, "score": sc, "applied": rot, "model": model_lab, "why": why})
             c = res_dict(list(cls.predict(img))[0])
             kind = str(c["label_names"][0])
             s = res_dict(list(tsr.get(kind, tsr["wired_table"]).predict(img))[0])

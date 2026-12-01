@@ -1,41 +1,34 @@
-"""Picks the pages of a batch for variety: 12 kinds of table page, 50 GASTAT + 50 Umm Al-Qura, at most
-2 pages from one PDF (bulletin or gazette issue), plus a reserve that replaces pages that cannot be labelled.
+"""Picks the pages of a batch: the kinds of table page and their counts come from tables.yaml (pick.kinds),
+at most pick.max_per_pdf pages from one PDF, plus a reserve that replaces pages that cannot be labelled.
 
-  uv run --with pdfplumber python -m ocrsaai.tables.pick batch1 [--seed 1] [--reserve 20] [--exclude other_batch]
+  python -m ocrsaai.tables.pick batch2 --candidates      # step 1: candidate pool, Ovis reads it next
+  python -m ocrsaai.tables.pick batch2 --scores <ovis_score.jsonl>   # step 2: the hardest pages of each kind
 
-Kinds are filled rarest first, so a page that fits two kinds counts for the rarer one. Each picked page
-gets `kind` and `reason` tags. Writes DATA_ROOT/tables/<batch>/pages.jsonl and pick_report.md.
+Pages of earlier batches (pick.exclude, picked and reserve) are never used. Before a page becomes a candidate
+the filters run (filters.py): pages whose fonts did not render are left out, and table boxes the layout model
+also marks as a chart are dropped (kept in the row as dropped_boxes, so nothing disappears silently). Ovis
+output already on disk for a candidate (pick.reuse_ovis_from) is copied, so Ovis only reads new pages.
+Kinds are filled rarest first, so a page that fits two kinds counts for the rarer one. A kind with too few
+candidates gives its places to the other kinds of the same source. Writes DATA_ROOT/tables/<batch>/
+candidates.jsonl, filtered.jsonl (pages left out and why), pages.jsonl and pick_report.md.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import random
 import re
+import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .common import batch_dir, load_pages, read_jsonl, write_jsonl
+from . import filters
+from .common import SOURCES, add_cfg_args, batch_dir, load_cfg, load_pages, read_jsonl, write_jsonl
 
 AR = re.compile(r"[؀-ۿ]")
 LAT = re.compile(r"[A-Za-z]")
 UNITS = ["(بالريال", "بالريال)", "(ريال", "ريال)", "(%)", "(بالألف", "بالألف)", "(بالمليون", "بالمليون)",
          "(مليون", "مليون)", "(ألف", "ألف)"]
-
-# kind, source, target count, why
-KINDS = [
-    ("g_scan", "gastat", 3, "Scanned page: no text layer, so no PDF check (only 3 scanned GASTAT pages have tables)"),
-    ("g_sideways", "gastat", 8, "Printed sideways: rotation check"),
-    ("g_ltr", "gastat", 8, "Left-to-right or bilingual table: the mirrored-column failure"),
-    ("g_chart_table", "gastat", 8, "Chart and table on one page: only the table is labelled"),
-    ("g_table_text", "gastat", 8, "Table inside running text"),
-    ("g_full", "gastat", 15, "Full-page statistical table"),
-    ("u_scan", "ummalqura", 8, "Scanned or no text layer"),
-    ("u_units", "ummalqura", 6, "Budget or financial table with units in brackets"),
-    ("u_busiest", "ummalqura", 6, "Busiest pages: hardest reading order"),
-    ("u_many", "ummalqura", 10, "Three or more tables on one page"),
-    ("u_dense", "ummalqura", 12, "Dense full-page table (tables cover 70% or more of the page)"),
-    ("u_text", "ummalqura", 8, "Table inside legal text"),
-]
 
 
 def table_share(p) -> float:
@@ -66,57 +59,39 @@ def direction_signal(p) -> str | None:
     return None
 
 
-def candidates(kind: str, pages: dict) -> list:
-    out = []
-    for p in pages.values():
-        t = p.tables
-        if not t:
-            continue
-        pt = p.rec.get("page_type", "")
-        scan = bool(p.rec.get("scan")) or p.text_chars == 0
-        n_blocks = len(p.boxes)
-        if kind in ("g_scan", "u_scan"):
-            ok = scan
-        elif kind == "g_sideways":
-            ok = p.rotation in (90, 180, 270) or p.lw > p.lh
-        elif kind == "g_ltr":
-            ok = not scan and p.rotation == 0 and pt.startswith("table")
-        elif kind == "g_chart_table":
-            ok = pt.startswith("chart_table") and not scan
-        elif kind in ("g_table_text", "u_text"):
-            ok = pt == "table_part"
-        elif kind == "g_full":
-            ok = pt == "table_full"
-        elif kind == "u_units":
-            ok = not scan and any(u in (p.rec.get("text_layer") or "") for u in UNITS)
-        elif kind == "u_busiest":
-            ok = n_blocks >= 71
-        elif kind == "u_many":
-            ok = len(t) >= 3
-        elif kind == "u_dense":
-            ok = table_share(p) >= 0.7
-        else:
-            ok = False
-        if ok:
-            out.append(p)
-    return out
+def fits(kind: str, p) -> bool:
+    t = p.tables
+    if not t:
+        return False
+    pt = p.rec.get("page_type", "")
+    scan = bool(p.rec.get("scan")) or p.text_chars == 0
+    if kind in ("g_scan", "u_scan"):
+        return scan
+    if kind == "g_sideways":
+        return p.rotation in (90, 180, 270) or p.lw > p.lh
+    if kind == "g_ltr":
+        return not scan and p.rotation == 0 and pt.startswith("table")
+    if kind == "g_chart_table":
+        return pt.startswith("chart_table") and not scan
+    if kind in ("g_table_text", "u_text"):
+        return pt == "table_part"
+    if kind == "g_full":
+        return pt == "table_full"
+    if kind == "u_units":
+        return not scan and any(u in (p.rec.get("text_layer") or "") for u in UNITS)
+    if kind == "u_busiest":
+        return len(p.boxes) >= 71
+    if kind == "u_many":
+        return len(t) >= 3
+    if kind == "u_dense":
+        return table_share(p) >= 0.7
+    return False
 
 
-def ordered_candidates(kind: str, src: str, n: int, rng: random.Random, used: set) -> tuple[list, dict]:
-    pages = load_pages(src)
-    cand = [p for p in candidates(kind, pages) if p.id not in used]
+def ordered(kind: str, src: str, rng: random.Random, used: set) -> list:
+    """Candidates of a kind, PDFs taking turns, so one long bulletin does not fill the kind."""
+    cand = [p for p in load_pages(src).values() if p.id not in used and fits(kind, p)]
     rng.shuffle(cand)
-    dirs = {}
-    if kind == "g_ltr":  # expensive check, so only until enough are found
-        found = []
-        for p in cand:
-            d = direction_signal(p)
-            if d:
-                found.append((0 if d == "ltr" else 1, p, d))
-            if len([f for f in found if f[0] == 0]) >= 3 * n or len(found) >= 6 * n:
-                break
-        found.sort(key=lambda f: f[0])
-        return [f[1] for f in found], {f[1].id: f[2] for f in found}
     by_pdf = defaultdict(list)
     for p in cand:
         by_pdf[p.pdf].append(p)
@@ -125,101 +100,165 @@ def ordered_candidates(kind: str, src: str, n: int, rng: random.Random, used: se
         for k in list(by_pdf):
             if by_pdf[k]:
                 order.append(by_pdf[k].pop(0))
-    return order, dirs
+    return order
 
 
-def row_for(p, kind: str, why: str, dirs: dict) -> dict:
+def row_for(p, kind: str, why: str, direction: str | None, tables: list, dropped: list) -> dict:
     return {"id": p.id, "source": p.source, "pdf": p.pdf, "page": p.page, "kind": kind, "reason": why,
-            "n_tables": len(p.tables), "rotation": p.rotation, "scan": bool(p.rec.get("scan")) or p.text_chars == 0,
-            "direction_hint": dirs.get(p.id), "layout_wh": [p.lw, p.lh],
-            "tables_layout": [[round(v, 1) for v in b] for b in p.tables],
+            "n_tables": len(tables), "rotation": p.rotation, "scan": bool(p.rec.get("scan")) or p.text_chars == 0,
+            "direction_hint": direction, "layout_wh": [p.lw, p.lh],
+            "tables_layout": [[round(v, 1) for v in b] for b in tables], "dropped_boxes": dropped,
             "src": {k: p.rec.get(k) for k in ("usage", "official", "notice", "notice_ar", "page_url", "source_url",
                                                 "title", "issue", "date", "source_name") if p.rec.get(k) is not None}}
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("batch")
-    ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--reserve", type=int, default=20)
-    ap.add_argument("--exclude", nargs="*", default=[], help="earlier batches whose pages are not reused")
-    ap.add_argument("--candidates", type=int, default=0,
-                    help="write up to N candidates per kind to candidates.jsonl (for the Ovis failure score) and stop")
-    ap.add_argument("--scores", default="", help="ovis_score.jsonl: pick the highest-scoring pages of each kind")
-    a = ap.parse_args()
-    rng = random.Random(a.seed)
-    out_dir = batch_dir(a.batch)
-    used = {r["id"] for b in a.exclude for r in read_jsonl(batch_dir(b) / "pages.jsonl")}
+def earlier_pages(batches: list[str]) -> set:
+    return {r["id"] for b in batches for r in read_jsonl(batch_dir(b) / "pages.jsonl")}
 
-    if a.candidates:
-        rows, seen = [], set(used)
-        for kind, src, n, why in KINDS:
-            order, dirs = ordered_candidates(kind, src, n, rng, seen)
-            take = []
-            per_pdf = Counter()
-            for p in order:
-                if len(take) >= a.candidates:
-                    break
-                if p.id in seen or per_pdf[p.pdf] >= 3:
-                    continue
-                take.append(p)
-                seen.add(p.id)
-                per_pdf[p.pdf] += 1
-            rows += [row_for(p, kind, why, dirs) for p in take]
-            print(f"{kind}: {len(take)} candidates")
-        write_jsonl(out_dir / "candidates.jsonl", rows)
-        img = out_dir / "cands" / "images"
-        img.mkdir(parents=True, exist_ok=True)
-        from .common import SOURCES
+
+def reuse_ovis(out_dir: Path, rows: list[dict], pools: list[str]) -> int:
+    """Copy Ovis output an earlier candidate pool already has, so Ovis skips those pages."""
+    have = {}
+    for b in pools:
+        cd = batch_dir(b) / "cands"
+        for r in read_jsonl(cd / "ovis.jsonl"):
+            if (cd / "ovis" / f"{r['id']}.md").exists():
+                have[r["id"]] = (r, cd / "ovis" / f"{r['id']}.md")
+    cd = out_dir / "cands"
+    (cd / "ovis").mkdir(parents=True, exist_ok=True)
+    known = {r["id"] for r in read_jsonl(cd / "ovis.jsonl")}
+    n = 0
+    with open(cd / "ovis.jsonl", "a", encoding="utf-8") as f:
         for r in rows:
-            dst = img / f"{r['id']}.png"
-            if not dst.exists():
-                dst.symlink_to(SOURCES[r["source"]] / "images" / f"{r['id']}.png")
-        print(f"{len(rows)} candidates, images linked in {img}")
-        return
+            if r["id"] in have and r["id"] not in known:
+                rec, md = have[r["id"]]
+                shutil.copyfile(md, cd / "ovis" / md.name)
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                n += 1
+    return n
 
-    score = {}
-    if a.scores:
-        for r in read_jsonl(Path(a.scores)):
-            score[r["id"]] = r["score"]
+
+def build_candidates(batch: str, cfg: dict) -> None:
+    pc, fc = cfg["pick"], cfg["filters"]
+    out_dir = batch_dir(batch)
+    rng = random.Random(pc["seed"])
+    used = earlier_pages(pc["exclude"])
+    reused_ids = set()
+    for b in pc.get("reuse_ovis_from") or []:
+        reused_ids |= {r["id"] for r in read_jsonl(batch_dir(b) / "cands" / "ovis.jsonl")}
+    rows, seen, left_out = [], set(used), []
+    checked: dict[str, str | None] = {}
+    for kind, src, n, why in sorted(pc["kinds"], key=lambda k: k[2]):
+        order = ordered(kind, src, rng, seen)
+        # pages Ovis already read come first: they cost nothing
+        order.sort(key=lambda p: p.id not in reused_ids)
+        take, per_pdf = [], Counter()
+        for p in order:
+            if len(take) >= pc["candidates_per_kind"]:
+                break
+            if p.id in seen or per_pdf[p.pdf] >= 3:
+                continue
+            if p.id not in checked:
+                checked[p.id] = filters.render_problem(p, fc["render"])
+                if checked[p.id]:
+                    left_out.append({"id": p.id, "kind": kind, "why": checked[p.id]})
+            if checked[p.id]:
+                continue
+            tables, dropped = filters.chart_boxes(p, fc["chart"])
+            if not tables:
+                left_out.append({"id": p.id, "kind": kind, "why": "every table box is a chart", "dropped": dropped})
+                continue
+            direction = None
+            if kind == "g_ltr":
+                direction = direction_signal(p)
+                if not direction:
+                    continue
+            take.append(row_for(p, kind, why, direction, tables, dropped))
+            seen.add(p.id)
+            per_pdf[p.pdf] += 1
+        rows += take
+        print(f"{kind}: {len(take)} candidates ({sum(r['id'] in reused_ids for r in take)} already read by Ovis)")
+    write_jsonl(out_dir / "candidates.jsonl", rows)
+    write_jsonl(out_dir / "filtered.jsonl", left_out)
+    img = out_dir / "cands" / "images"
+    img.mkdir(parents=True, exist_ok=True)
+    for r in rows:
+        dst = img / f"{r['id']}.png"
+        if not dst.exists():
+            dst.symlink_to(SOURCES[r["source"]] / "images" / f"{r['id']}.png")
+    n = reuse_ovis(out_dir, rows, pc.get("reuse_ovis_from") or [])
+    print(f"{len(rows)} candidates, {n} Ovis readings reused, {len(left_out)} pages left out by the filters "
+          f"(filtered.jsonl), images linked in {img}")
+
+
+def pick(batch: str, cfg: dict, scores_path: Path) -> None:
+    pc = cfg["pick"]
+    out_dir = batch_dir(batch)
+    used = earlier_pages(pc["exclude"])
+    score = {r["id"]: r["score"] for r in read_jsonl(scores_path)}
+    cands = [r for r in read_jsonl(out_dir / "candidates.jsonl") if r["id"] not in used and r["id"] in score]
+    kinds = sorted(pc["kinds"], key=lambda k: k[2])
+    pool = {k[0]: sorted([r for r in cands if r["kind"] == k[0]], key=lambda r: -score[r["id"]]) for k in kinds}
+    # places of a kind with too few candidates go to the other kinds of the same source, most candidates first
+    target = {k[0]: k[2] for k in kinds}
+    for kind, src, n, _ in kinds:
+        short = n - len(pool[kind])
+        while short > 0:
+            others = sorted([k for k in kinds if k[1] == src and k[0] != kind and len(pool[k[0]]) > target[k[0]]],
+                            key=lambda k: target[k[0]] - len(pool[k[0]]))
+            if not others:
+                break
+            target[others[0][0]] += 1
+            target[kind] -= 1
+            short -= 1
     per_pdf: Counter = Counter()
     picked, reserve = [], []
-    pools = {}
-    cands = read_jsonl(out_dir / "candidates.jsonl") if score else []
-    for kind, src, n, why in KINDS:
-        if score:
-            rows = [r for r in cands if r["kind"] == kind and r["id"] not in used]
-            rows.sort(key=lambda r: -score.get(r["id"], -1))
-        else:
-            order, dirs = ordered_candidates(kind, src, n, rng, used)
-            rows = [row_for(p, kind, why, dirs) for p in order]
-        pools[kind] = len(rows)
+    for kind, src, n, why in kinds:
+        n = target[kind]
         take = []
-        for r in rows:
-            if len(take) >= n + max(1, round(a.reserve * n / 100)):
+        for r in pool[kind]:
+            if len(take) >= n + max(1, round(pc["reserve"] * n / 100)):
                 break
-            if r["id"] in used or per_pdf[r["pdf"]] >= 2:
+            if r["id"] in used or per_pdf[r["pdf"]] >= pc["max_per_pdf"]:
                 continue
             take.append(r)
             used.add(r["id"])
             per_pdf[r["pdf"]] += 1
         for i, r in enumerate(take):
-            if score:
-                r["ovis_score"] = score.get(r["id"])
+            r["ovis_score"] = score.get(r["id"])
             (picked if i < n else reserve).append(r)
-    reserve = reserve[: a.reserve]
+    reserve = reserve[: pc["reserve"]]
     for r in reserve:
         r["reserve"] = True
     write_jsonl(out_dir / "pages.jsonl", picked + reserve)
     c = Counter(r["kind"] for r in picked)
-    lines = [f"# Batch {a.batch}: page pick (seed {a.seed}{', by Ovis failure score' if score else ''})", "",
-             "| Kind | Source | Picked | Target | Candidates | Why |", "|---|---|---|---|---|---|"]
-    for kind, src, n, why in KINDS:
-        lines.append(f"| {kind} | {src} | {c[kind]} | {n} | {pools[kind]} | {why} |")
+    lines = [f"# Batch {batch}: page pick (seed {pc['seed']}, by Ovis failure score)", "",
+             "| Kind | Source | Picked | Planned | Candidates | Why |", "|---|---|---|---|---|---|"]
+    for kind, src, n, why in pc["kinds"]:
+        lines.append(f"| {kind} | {src} | {c[kind]} | {n} | {len(pool.get(kind, []))} | {why} |")
+    left = read_jsonl(out_dir / "filtered.jsonl")
+    dropped = sum(len(r.get("dropped_boxes") or []) for r in picked + reserve)
     lines += ["", f"Picked {len(picked)}, reserve {len(reserve)}, tables in picked pages "
-              f"{sum(r['n_tables'] for r in picked)}, PDFs {len({r['pdf'] for r in picked})}."]
+              f"{sum(r['n_tables'] for r in picked)}, PDFs {len({r['pdf'] for r in picked})}. "
+              f"Pages of {', '.join(pc['exclude']) or 'no earlier batch'} excluded.",
+              f"Filters: {len(left)} candidate pages left out (font not rendered or only charts), "
+              f"{dropped} chart boxes dropped from picked pages. Details in filtered.jsonl and dropped_boxes."]
     (out_dir / "pick_report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("batch")
+    ap.add_argument("--candidates", action="store_true", help="write the candidate pool and stop")
+    ap.add_argument("--scores", default="", help="ovis_score.jsonl (default: cands/ovis_score.jsonl)")
+    add_cfg_args(ap)
+    a = ap.parse_args()
+    cfg = load_cfg(a.batch, a.sets)
+    if a.candidates:
+        build_candidates(a.batch, cfg)
+    else:
+        pick(a.batch, cfg, Path(a.scores) if a.scores else batch_dir(a.batch) / "cands" / "ovis_score.jsonl")
 
 
 if __name__ == "__main__":

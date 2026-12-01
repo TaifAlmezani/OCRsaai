@@ -1,0 +1,118 @@
+# Table labelling settings. Every batch reads this file; a batch can override any key in
+# DATA_ROOT/tables/<batch>/config.yaml (same layout, only the keys that change), and one run can override a
+# key with --set section.key=value. The settings a step used are saved in the batch folder (config.used.yaml).
+#
+# pick       Which pages a batch gets. Each kind is filled with the pages base OvisOCR3 does worst on
+#            (failure score from its own output against the PDF; never a label). Pages of earlier batches
+#            (picked and reserve) are never reused. Ovis output of earlier candidate pools is reused, so only
+#            new candidates are read. A kind with too few pages gives its places to the other kinds of its
+#            source.
+# filters    Run before picking. render: a page whose PDF text is drawn with fonts that are not embedded and
+#            do not show in the page image is skipped (batch 1: gastat 72dffd67 pages 2 and 6). chart: a
+#            table box that the layout model also marks as a chart or image is dropped.
+# crops      Margin around each table, and the longest side sent to a model.
+# gemini     Gemini through OpenRouter writes each table as HTML (structure and text in one call). It may
+#            answer that the image is not a table (then the table is skipped with that reason, never silently).
+#            budget_usd is a hard stop for all OpenRouter calls of the batch.
+# bands      A table whose answer loops or is cut at max_tokens is read again in bands of rows; the band
+#            edges come from the PDF grid or the table model, so no row is cut.
+# qwen       Qwen3.5-9B (local) writes the table as HTML as the fourth structure source. It runs only on
+#            tables the others did not settle (and on scans when scans: true).
+# structure  Two grids agree when this share of cell slots is the same.
+# cells      Nuqta and AIN read cells the cheap sources did not settle. A cell taller than one text line is
+#            cut into its lines and each line is read alone (AIN reads only the first line of a tall crop).
+# decide     How a cell and a table are settled.
+#            local_only_confirm: Nuqta and AIN may only confirm Gemini, never replace it, when the cell box
+#              does not come from a grid that agrees with Gemini's grid.
+#            disagreement: what an unsettled cell gets. "pdf_then_gemini" = the reading whose digits match the
+#              PDF, else Gemini's (T's rule for batch 1); "review" = the cell stays yellow for review.
+#            accept: tables that need no person. all_agree = no flag at all; gemini_only_clean = only Gemini
+#              read some cells and nothing else is flagged (T's rule for batch 1); rule_settled = cells
+#              settled by the disagreement rule, no red flag.
+# review     sample_pages: accepted pages a person still checks, picked at random.
+# judge      Second check after review: a model compares the table image with the saved label on N random
+#            reviewed pages and lists cells it thinks are wrong; only those pages go back to review.
+# export     Where the batch goes; usage terms are per source.
+
+pick:
+  seed: 2
+  exclude: [batch1]              # earlier batches: their pages are never picked again
+  reuse_ovis_from: [batch1]      # Ovis output already on disk for these candidate pools
+  candidates_per_kind: 120
+  max_per_pdf: 2
+  reserve: 20
+  kinds:   # kind, source, pages, why
+    - [g_scan, gastat, 0, "Scanned page: no text layer, so no PDF check"]
+    - [g_sideways, gastat, 8, "Printed sideways: rotation check"]
+    - [g_ltr, gastat, 8, "Left-to-right or bilingual table: the mirrored-column failure"]
+    - [g_chart_table, gastat, 8, "Chart and table on one page: only the table is labelled"]
+    - [g_table_text, gastat, 10, "Table inside running text"]
+    - [g_full, gastat, 16, "Full-page statistical table"]
+    - [u_scan, ummalqura, 4, "Scanned or no text layer"]
+    - [u_units, ummalqura, 8, "Budget or financial table with units in brackets"]
+    - [u_busiest, ummalqura, 6, "Busiest pages: hardest reading order"]
+    - [u_many, ummalqura, 10, "Three or more tables on one page"]
+    - [u_dense, ummalqura, 14, "Dense full-page table (tables cover 70% or more of the page)"]
+    - [u_text, ummalqura, 8, "Table inside legal text"]
+
+filters:
+  render:
+    min_nonembedded_objects: 10   # text objects in fonts the PDF does not embed
+    max_missing_share: 0.5        # share of those that leave no ink in the page image
+  chart:
+    labels: [chart, image]
+    max_overlap: 0.5              # share of the table box covered by a chart/image box
+
+crops:
+  margin_share: 0.02
+  margin_min_px: 12
+  max_side: 2560
+
+gemini:
+  model: google/gemini-3.1-pro-preview
+  effort: low
+  concurrency: 8
+  budget_usd: 8.0
+  prompt_version: t2
+  reuse_prompt_versions: [t1]     # answers made with these prompts are kept (t2 only adds "not a table")
+
+bands:
+  rows_per_band: 20
+  min_rows: 30                    # tables with this many PDF-grid rows are read in bands from the start
+
+qwen:
+  enabled: true
+  scans: true
+  max_tokens: 6000
+
+structure:
+  agree: 0.95
+
+cells:
+  voters: [A, B]
+  margin_px: 3
+  min_height: 64
+  split_lines: true
+  max_tokens: 256
+
+decide:
+  local_only_confirm: true
+  disagreement: pdf_then_gemini
+  accept:
+    all_agree: true
+    gemini_only_clean: true
+    rule_settled: true
+
+review:
+  sample_pages: 20
+  sample_seed: 1
+
+judge:
+  model: google/gemini-3.1-pro-preview
+  effort: low
+  pages: 50
+  seed: 1
+  concurrency: 8
+
+export:
+  repo: ""                       # set per batch, e.g. OCRData/tables_batch2 (upload only when T says so)

@@ -40,6 +40,38 @@ def batch_dir(batch: str) -> Path:
     return d
 
 
+def _merge(a: dict, b: dict) -> dict:
+    out = dict(a)
+    for k, v in (b or {}).items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def load_cfg(batch: str, sets: list[str] | None = None, save: bool = True) -> dict:
+    """tables.yaml, then DATA_ROOT/tables/<batch>/config.yaml, then --set section.key=value overrides.
+    The result is written to the batch folder as config.used.yaml so a run can be traced to its settings."""
+    import yaml
+    cfg = yaml.safe_load(open(REPO / "tables.yaml"))
+    over = batch_dir(batch) / "config.yaml"
+    if over.exists():
+        cfg = _merge(cfg, yaml.safe_load(open(over)) or {})
+    for s in sets or []:
+        key, val = s.split("=", 1)
+        node = cfg
+        parts = key.split(".")
+        for p in parts[:-1]:
+            node = node.setdefault(p, {})
+        node[parts[-1]] = yaml.safe_load(val)
+    if save:
+        (batch_dir(batch) / "config.used.yaml").write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False))
+    return cfg
+
+
+def add_cfg_args(ap) -> None:
+    ap.add_argument("--set", dest="sets", action="append", default=[], metavar="SECTION.KEY=VALUE",
+                    help="override one setting of tables.yaml for this run")
+
+
 def to_data_rel(pdf: str) -> str:
     p = str(pdf)
     for root in (str(HOST_DATA).rstrip("/") + "/", str(DATA).rstrip("/") + "/", "/data/"):

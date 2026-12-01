@@ -28,6 +28,7 @@ button { font:inherit; padding:6px 12px; border-radius:8px; border:1px solid var
 button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
 button:focus-visible, [contenteditable]:focus { outline:2px solid var(--accent); outline-offset:1px; }
 kbd { font: 12px ui-monospace, monospace; background:var(--bg); border:1px solid var(--rule); border-radius:4px; padding:0 4px; }
+button.primary kbd { background:rgba(255,255,255,.2); color:#fff; border-color:rgba(255,255,255,.5); }
 .tscroll { overflow:auto; max-height:62vh; border:1px solid var(--rule); border-radius:8px; }
 table.g { border-collapse:collapse; font-size:14px; font-variant-numeric: tabular-nums; }
 table.g td, table.g th { border:1px solid var(--rule); padding:4px 8px; min-width:40px; vertical-align:middle; unicode-bidi: plaintext; }
@@ -37,6 +38,9 @@ table.g .f-cell { background:var(--flag); }
 table.g .f-digits, table.g .f-total { background:var(--bad); color:var(--badink); }
 table.g .risky { box-shadow: inset 0 0 0 1px #c99a00; }
 table.g .sel { outline:2px solid var(--sel); outline-offset:-2px; }
+table.g .range { background:rgba(43,89,195,.15); }
+table.g .f-judge { background:#e7dcff; }
+table.g .f-rule { box-shadow: inset 0 -3px 0 #c99a00; }
 table.g .done { }
 .panel { display:grid; gap:8px; }
 .chips { display:flex; flex-wrap:wrap; gap:6px; }
@@ -77,13 +81,23 @@ textarea { width:100%; font:inherit; min-height:48px; border:1px solid var(--rul
       <button id="flip" title="Alt+D">Flip direction <kbd>Alt D</kbd></button>
       <button id="header" title="Alt+H">Header row on/off <kbd>Alt H</kbd></button>
       <button id="skiptable">Skip table</button>
+    </div>
+    <div class="toolbar" title="Shift+click a second cell to select a block of cells">
+      <span class="meta">Cells:</span>
+      <button id="merge" title="Alt+M">Merge <kbd>Alt M</kbd></button>
+      <button id="split" title="Alt+S">Split merged <kbd>Alt S</kbd></button>
+      <button id="colafter" title="Alt+C">Column after <kbd>Alt C</kbd></button>
+      <button id="coldel">Delete column</button>
+      <button id="rowafter" title="Alt+R">Row below <kbd>Alt R</kbd></button>
+      <button id="rowdel">Delete row</button>
+      <button id="undo" title="Alt+Z">Undo <kbd>Alt Z</kbd></button>
       <button id="skippage">Skip page</button>
     </div>
     <div class="flags" id="flags"></div>
     <div class="status" id="savestate"></div>
     <div class="tscroll"><table class="g" id="grid"></table></div>
     <div class="panel" style="margin-top:10px">
-      <div class="meta" id="cellinfo">Click a cell. Coloured cells need a look: yellow = readers disagree, red = digits or a total do not match the PDF, thin gold edge = brackets, %, dashes or separators.</div>
+      <div class="meta" id="cellinfo">Click a cell. Coloured cells need a look: yellow = readers disagree, red = digits or a total do not match the PDF, purple = the second check reads it differently, gold underline = settled by the PDF-then-Gemini rule, thin gold edge = brackets, %, dashes or separators. Shift+click a second cell to select a block for Merge.</div>
       <div class="chips" id="chips"></div>
       <label class="meta" for="note">Note on this table (structure problems, wrong box, anything for me to fix)</label>
       <textarea id="note"></textarea>
@@ -91,8 +105,9 @@ textarea { width:100%; font:inherit; min-height:48px; border:1px solid var(--rul
   </section>
 </main>
 <script>
-let queue = [], qi = 0, page = null, ti = 0, sel = null, saveTimer = null;
+let queue = [], qi = 0, page = null, ti = 0, sel = null, anchor = null, saveTimer = null, history = [];
 const $ = id => document.getElementById(id);
+const DONE = ["reviewed", "skipped", "auto_ok", "not_table"];
 const api = (u, o) => fetch(u, o).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
 const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 
@@ -110,7 +125,7 @@ async function loadQueue(goto) {
 }
 async function loadPage() {
   page = await api("/api/page/" + encodeURIComponent(queue[qi].id));
-  ti = Math.max(0, page.tables.findIndex(t => t.status !== "reviewed" && t.status !== "skipped"));
+  ti = Math.max(0, page.tables.findIndex(t => !DONE.includes(t.status)));
   $("pageinfo").textContent = `${qi + 1}/${queue.length} · ${page.id}${page.reserve ? " · reserve" : ""}`;
   $("reason").textContent = `${page.kind}: ${page.reason || ""}`;
   $("pageimg").src = "/img/page/" + encodeURIComponent(page.id);
@@ -133,7 +148,7 @@ function drawBoxes() {
 function flagsFor(c) { return (cur().flags || []).filter(f => f.r === c.r && f.c === c.c); }
 function renderTable() {
   const t = cur();
-  $("tabs").innerHTML = page.tables.map((x, i) => `<button class="${i === ti ? "cur" : ""}" data-i="${i}">Table ${i + 1} ${x.status === "reviewed" ? "✓" : x.status === "skipped" ? "–" : ""}</button>`).join("");
+  $("tabs").innerHTML = page.tables.map((x, i) => `<button class="${i === ti ? "cur" : ""}" data-i="${i}">Table ${i + 1} ${x.status === "reviewed" || x.status === "auto_ok" ? "✓" : x.status === "skipped" || x.status === "not_table" ? "–" : ""}</button>`).join("");
   $("tabs").querySelectorAll("button").forEach(b => b.onclick = () => { ti = +b.dataset.i; renderTable(); });
   $("cropimg").src = "/img/table/" + encodeURIComponent(t.id);
   drawBoxes();
@@ -143,7 +158,9 @@ function renderTable() {
   $("flags").innerHTML = pf.map(f => `<span class="pill bad">${esc(f.note)}</span>`).join("") +
     `<span class="pill ${t.clean ? "ok" : "warn"}">${t.clean ? "no flags" : (t.flags || []).filter(f => f.r !== undefined).length + " flagged cells"}</span>` +
     `<span class="pill">${t.dir === "rtl" ? "right to left" : "left to right"}</span>` +
-    (t.status === "reviewed" ? `<span class="pill ok">accepted</span>` : "");
+    (t.status === "reviewed" ? `<span class="pill ok">accepted</span>` : "") +
+    (t.status === "auto_ok" ? `<span class="pill ok">accepted by rule: ${esc((t.grid && t.grid.by || "").replace("auto: ", ""))}</span>` : "") +
+    (t.status === "not_table" || t.status === "skipped" ? `<span class="pill">${esc(t.error || t.status)}</span>` : "");
   if (!g || !g.cells) { $("grid").innerHTML = `<tr><td>No table could be read: ${esc(t.error || "")}. Skip it or note what is wrong.</td></tr>`; return; }
   $("grid").dir = t.dir === "rtl" ? "rtl" : "ltr";
   const rows = {};
@@ -158,7 +175,8 @@ function renderTable() {
   });
   $("grid").innerHTML = html;
   $("grid").querySelectorAll("[data-i]").forEach(el => {
-    el.onfocus = () => select(+el.dataset.i);
+    el.onmousedown = e => { if (e.shiftKey && sel !== null) { e.preventDefault(); setRange(sel, +el.dataset.i); } };
+    el.onfocus = () => { anchor = null; select(+el.dataset.i); };
     el.oninput = () => { g.cells[+el.dataset.i].text = el.textContent; g.cells[+el.dataset.i].edited = true; queueSave(); };
   });
   sel = null; $("chips").innerHTML = "";
@@ -171,7 +189,8 @@ function select(i) {
   const fl = flagsFor(c);
   $("cellinfo").innerHTML = `Row ${c.r + 1}, column ${c.c + 1}` + (c.how ? ` · decided by ${esc(c.how)}` : "") +
     (fl.length ? " · " + fl.map(f => `<b>${esc(f.note)}</b>`).join(" · ") : "");
-  const rd = c.readings || {}, seen = new Map();
+  const rd = Object.assign({}, c.readings || {}), seen = new Map();
+  fl.filter(f => f.choice !== undefined).forEach(f => rd["second check"] = f.choice);
   for (const [k, v] of Object.entries(rd)) { if (v === null || v === undefined) continue; const key = v.trim(); seen.set(key, (seen.get(key) ? seen.get(key) + ", " : "") + k); }
   $("chips").innerHTML = [...seen].map(([v, who]) => `<span class="chip" data-v="${esc(v)}">${esc(v) || "(empty)"}<small>${esc(who)}</small></span>`).join("");
   $("chips").querySelectorAll(".chip").forEach(ch => ch.onclick = () => {
@@ -217,7 +236,7 @@ async function save(action, extra = {}) {
 }
 async function accept() {
   clearTimeout(saveTimer); await save("accept");
-  const nextT = page.tables.findIndex(x => x.status !== "reviewed" && x.status !== "skipped");
+  const nextT = page.tables.findIndex(x => !DONE.includes(x.status));
   if (nextT >= 0) { ti = nextT; renderTable(); } else { await loadQueue(); }
 }
 function flip() {
@@ -234,6 +253,94 @@ function toggleHeader() {
   const r = t.grid.cells[sel].r, rowCells = t.grid.cells.filter(c => c.r === r), on = !rowCells.every(c => c.th);
   rowCells.forEach(c => c.th = on); queueSave(); renderTable();
 }
+// ---- structure edits: merge, split, insert and delete rows and columns ----
+function nCols(g) { return Math.max(0, ...g.cells.map(c => c.c + c.cs)); }
+function nRows(g) { return Math.max(0, ...g.cells.map(c => c.r + c.rs)); }
+function setRange(a, b) {
+  const g = cur().grid, A = g.cells[a], B = g.cells[b];
+  anchor = {r0: Math.min(A.r, B.r), c0: Math.min(A.c, B.c), r1: Math.max(A.r + A.rs, B.r + B.rs) - 1, c1: Math.max(A.c + A.cs, B.c + B.cs) - 1};
+  document.querySelectorAll("#grid .range").forEach(e => e.classList.remove("range"));
+  g.cells.forEach((c, i) => { if (inRange(c)) $("grid").querySelector(`[data-i="${i}"]`).classList.add("range"); });
+  $("cellinfo").textContent = `Block rows ${anchor.r0 + 1}-${anchor.r1 + 1}, columns ${anchor.c0 + 1}-${anchor.c1 + 1}: press Merge.`;
+}
+function inRange(c) { return anchor && c.r >= anchor.r0 && c.r + c.rs - 1 <= anchor.r1 && c.c >= anchor.c0 && c.c + c.cs - 1 <= anchor.c1; }
+function snapshot() { const t = cur(); history.push({tid: t.id, grid: JSON.stringify(t.grid), flags: JSON.stringify(t.flags)}); if (history.length > 50) history.shift(); }
+function changed(msg, keep) {
+  const t = cur(); t.grid.structure_edited = true; t.grid.n_rows = nRows(t.grid); t.grid.n_cols = nCols(t.grid);
+  queueSave(); renderTable();
+  const i = keep ? t.grid.cells.indexOf(keep) : -1;  // keep the cursor on the cell that was being edited
+  if (i >= 0) { const el = $("grid").querySelector(`[data-i="${i}"]`); if (el) el.focus(); }
+  $("cellinfo").textContent = msg;
+}
+function unionBox(cs) { const b = cs.map(c => c.box).filter(Boolean); if (!b.length) return null;
+  return [Math.min(...b.map(x => x[0])), Math.min(...b.map(x => x[1])), Math.max(...b.map(x => x[2])), Math.max(...b.map(x => x[3]))]; }
+function moveFlags(fn) { const t = cur(); t.flags = (t.flags || []).map(f => f.r === undefined ? f : fn(f)).filter(Boolean); }
+function merge() {
+  const t = cur(), g = t.grid; if (!g || !anchor) { alert("Click a cell, then Shift+click another to select a block."); return; }
+  const inside = g.cells.filter(inRange);
+  const area = inside.reduce((s, c) => s + c.rs * c.cs, 0), want = (anchor.r1 - anchor.r0 + 1) * (anchor.c1 - anchor.c0 + 1);
+  if (inside.length < 2 || area !== want) { alert("The block cuts through a merged cell. Select a block whose edges follow the cells."); return; }
+  snapshot();
+  inside.sort((a, b) => a.r - b.r || a.c - b.c);
+  const keep = inside[0];
+  keep.text = inside.map(c => c.text.trim()).filter(Boolean).join(" ");
+  keep.rs = anchor.r1 - anchor.r0 + 1; keep.cs = anchor.c1 - anchor.c0 + 1; keep.box = unionBox(inside); keep.edited = true;
+  g.cells = g.cells.filter(c => c === keep || !inside.includes(c));
+  moveFlags(f => (f.r >= anchor.r0 && f.r <= anchor.r1 && f.c >= anchor.c0 && f.c <= anchor.c1 && !(f.r === keep.r && f.c === keep.c)) ? null : f);
+  anchor = null; changed("Merged. Undo with Alt+Z.", keep);
+}
+function split() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  const c = g.cells[sel]; if (c.rs === 1 && c.cs === 1) { alert("This cell is not merged. To split its text into two cells, add a column or row first."); return; }
+  snapshot();
+  for (let dr = 0; dr < c.rs; dr++) for (let dc = 0; dc < c.cs; dc++) if (dr || dc)
+    g.cells.push({r: c.r + dr, c: c.c + dc, rs: 1, cs: 1, th: c.th, text: "", edited: true});
+  c.rs = 1; c.cs = 1; c.edited = true; changed("Split into single cells; the text stays in the first one.", c);
+}
+function insertCol() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  snapshot();
+  const s = g.cells[sel], at = s.c + s.cs;  // new column right after the selected cell, in reading order
+  const covered = new Set();
+  g.cells.forEach(c => { if (c.c >= at) c.c += 1; else if (c.c + c.cs > at) { c.cs += 1; for (let dr = 0; dr < c.rs; dr++) covered.add(c.r + dr); } });
+  for (let r = 0; r < nRows(g); r++) if (!covered.has(r)) g.cells.push({r, c: at, rs: 1, cs: 1, th: g.cells.some(x => x.r === r && x.th), text: "", edited: true});
+  moveFlags(f => f.c >= at ? {...f, c: f.c + 1} : f);
+  changed(`Column added after column ${at}. Type or paste the split text into it.`, s);
+}
+function deleteCol() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  const col = g.cells[sel].c; if (!confirm(`Delete column ${col + 1}? Text in its single cells is lost.`)) return;
+  snapshot();
+  g.cells = g.cells.filter(c => !(c.c === col && c.cs === 1));
+  g.cells.forEach(c => { if (c.c > col) c.c -= 1; else if (c.c + c.cs > col) c.cs -= 1; });
+  moveFlags(f => f.c === col ? null : f.c > col ? {...f, c: f.c - 1} : f);
+  changed(`Column ${col + 1} deleted.`);
+}
+function insertRow() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  snapshot();
+  const s = g.cells[sel], at = s.r + s.rs;
+  const covered = new Set();
+  g.cells.forEach(c => { if (c.r >= at) c.r += 1; else if (c.r + c.rs > at) { c.rs += 1; for (let dc = 0; dc < c.cs; dc++) covered.add(c.c + dc); } });
+  for (let col = 0; col < nCols(g); col++) if (!covered.has(col)) g.cells.push({r: at, c: col, rs: 1, cs: 1, th: false, text: "", edited: true});
+  moveFlags(f => f.r >= at ? {...f, r: f.r + 1} : f);
+  changed(`Row added below row ${at}.`, s);
+}
+function deleteRow() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  const row = g.cells[sel].r; if (!confirm(`Delete row ${row + 1}?`)) return;
+  snapshot();
+  g.cells = g.cells.filter(c => !(c.r === row && c.rs === 1));
+  g.cells.forEach(c => { if (c.r > row) c.r -= 1; else if (c.r + c.rs > row) c.rs -= 1; });
+  moveFlags(f => f.r === row ? null : f.r > row ? {...f, r: f.r - 1} : f);
+  changed(`Row ${row + 1} deleted.`);
+}
+function undo() {
+  const t = cur(); for (let k = history.length - 1; k >= 0; k--) if (history[k].tid === t.id) {
+    const h = history.splice(k, 1)[0]; t.grid = JSON.parse(h.grid); t.flags = JSON.parse(h.flags); queueSave(); renderTable(); return; }
+}
+$("merge").onclick = merge; $("split").onclick = split; $("colafter").onclick = insertCol; $("coldel").onclick = deleteCol;
+$("rowafter").onclick = insertRow; $("rowdel").onclick = deleteRow; $("undo").onclick = undo;
 $("accept").onclick = accept;
 $("nextflag").onclick = () => nextFlag();
 $("flip").onclick = flip;
@@ -252,6 +359,11 @@ document.addEventListener("keydown", e => {
   }
   else if (e.altKey && (e.key === "d" || e.key === "D" || e.code === "KeyD")) { e.preventDefault(); flip(); }
   else if (e.altKey && (e.key === "h" || e.key === "H" || e.code === "KeyH")) { e.preventDefault(); toggleHeader(); }
+  else if (e.altKey && e.code === "KeyM") { e.preventDefault(); merge(); }
+  else if (e.altKey && e.code === "KeyS") { e.preventDefault(); split(); }
+  else if (e.altKey && e.code === "KeyC") { e.preventDefault(); insertCol(); }
+  else if (e.altKey && e.code === "KeyR") { e.preventDefault(); insertRow(); }
+  else if (e.altKey && e.code === "KeyZ") { e.preventDefault(); undo(); }
 });
 window.addEventListener("resize", drawBoxes);
 loadQueue();

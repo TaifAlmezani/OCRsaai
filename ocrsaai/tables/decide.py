@@ -1,19 +1,26 @@
 """Cell vote and checks: turns the structure, Gemini's text and the local readings into one grid per table with
-flags that tell the reviewer where to look.
+flags that tell the reviewer where to look, and accepts the tables that need no person.
 
-  uv run --with pyyaml python -m ocrsaai.tables.decide batch1
+  python -m ocrsaai.tables.decide batch2 [--set decide.disagreement=review]
 
 Per cell: settled by Gemini + PDF digits (no GPU), or at least two of Gemini / Nuqta / AIN agree after the
-vote rules in config.yaml (tashkeel and punctuation strict). Otherwise the cell is flagged with every reading
-as a choice. Checks: digits against the PDF text layer, totals rows, risky characters (brackets, %, dashes,
-separators), structure flags from the vote. Source "decided"; table status -> needs_review (batch 1 is fully
-reviewed; `clean` tells the review page which tables to show first).
+vote rules in config.yaml (tashkeel and punctuation strict). A cell nobody agrees on gets the
+decide.disagreement rule (T, batch 1: the reading that matches the PDF digits, else Gemini) or stays yellow.
+Checks: digits against the PDF text layer, totals rows, risky characters (brackets, %, dashes, separators),
+structure flags from the vote.
+Tables the decide.accept rules allow are saved as status auto_ok with final.by = "auto: <rule>"; everything
+else is needs_review. Red flags (digits, totals) and structure flags always go to a person. Then
+review.sample_pages fully accepted pages, picked at random, go back to review as a check of the rules.
+Person-reviewed tables are never touched.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
+import time
+from collections import Counter
 
 import yaml
 
@@ -21,7 +28,7 @@ from ocrsaai.textnorm import normalize
 
 from . import grid
 from .cells import NUMERIC, pdf_digits, settled_without_gpu
-from .common import REPO, batch_dir
+from .common import REPO, add_cfg_args, batch_dir, load_cfg
 from .db import DB
 from .pdftext import AR_DIGITS, digits_key
 
@@ -70,7 +77,31 @@ def totals_flags(g: dict) -> list[dict]:
     return flags
 
 
-def decide_table(db: DB, t, vcfg: dict) -> dict:
+def pdf_rule(c: dict, opts: dict, d: str | None, reversed_pdf: bool = False) -> tuple[str, str]:
+    """T's rule for batch 1: the reading whose digits match the PDF digits under the cell, else Gemini's.
+    The PDF digits are compared in one order only, the order this table's text layer uses (reversed_pdf):
+    allowing both let a reading with its digits backwards win (batch 1: 1437/81/17 for 1437/18/17)."""
+    if d:
+        want = d[::-1] if reversed_pdf else d
+        for name in ("gemini", "nuqta", "ain"):
+            v = opts.get(name)
+            if v is not None and v.strip() and digits_key(v) == want:
+                return v, f"rule: {name} matches the PDF digits"
+    return opts.get("gemini") or "", "rule: Gemini (no reading matches the PDF)"
+
+
+def pdf_digit_order(g: dict, pdf: dict) -> bool:
+    """True when this table's PDF text layer stores numbers back to front (judged by Gemini's readings)."""
+    same = rev = 0
+    for c in g["cells"]:
+        d, k = pdf.get((c["r"], c["c"])), digits_key(c.get("gemini") or "")
+        if d and k and len(set(k)) > 1 and d != d[::-1]:
+            same += k == d
+            rev += k == d[::-1]
+    return rev > same
+
+
+def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
     s = db.get(t["id"], "structure")["data"]
     g = json.loads(json.dumps(s["grid"]))
     pdf = pdf_digits(db, t["id"])
@@ -78,14 +109,17 @@ def decide_table(db: DB, t, vcfg: dict) -> dict:
     ra = (db.get(t["id"], "cellsA") or {}).get("data") or {}
     rb = (db.get(t["id"], "cellsB") or {}).get("data") or {}
     support = s.get("support") or []
-    # when the cell boxes came from a grid that did not agree with Gemini, the local readers may have read the
-    # wrong region: their readings may confirm Gemini but never replace it
-    confirm_only = support == ["gemini"]
+    # Nuqta and AIN read the cell box. When the boxes come from a grid that does not agree with Gemini's
+    # grid, a box may cover another cell, and two local readers reading the same wrong area agree with each
+    # other: they may then confirm Gemini but never replace it (batch 1: an 18-row table lost 11 rows that way).
+    confirm_only = dcfg["local_only_confirm"] and (support == ["gemini"] or g.get("box_agrees") is False)
     flags = [{"kind": "structure", "note": f} for f in s.get("flags", [])]
+    reversed_pdf = pdf_digit_order(g, pdf) if sup else False
     for c in g["cells"]:
         key = f"{c['r']},{c['c']}"
         gm = c.get("gemini", c.get("text", ""))
         c["readings"] = {"gemini": gm, "nuqta": ra.get(key), "ain": rb.get(key)}
+        d = pdf.get((c["r"], c["c"])) if sup else None
         if settled_without_gpu(c, pdf, sup):
             c["text"], c["how"] = gm, "gemini+pdf"
         else:
@@ -95,19 +129,20 @@ def decide_table(db: DB, t, vcfg: dict) -> dict:
             opts = [v for v in [gm] + loc if v is not None]
             if len(opts) == 1:
                 c["text"], c["how"] = gm, "gemini only"
-                continue
-            if confirm_only:
+            elif confirm_only:
                 same = any(normalize(v, vcfg) == normalize(gm, vcfg) for v in loc)
                 c["text"], c["how"] = gm, ("vote" if same else "gemini only")
-                continue
-            norm = [normalize(v, vcfg) for v in opts]
-            agreed = next((opts[i] for i in range(len(opts)) if norm.count(norm[i]) >= 2), None)
-            if agreed is not None:
-                c["text"], c["how"] = agreed if gm is None or normalize(gm, vcfg) != normalize(agreed, vcfg) else gm, "vote"
             else:
-                c["text"], c["how"] = gm, "unsure"
-                flags.append({"r": c["r"], "c": c["c"], "kind": "cell", "note": "readers disagree"})
-        d = pdf.get((c["r"], c["c"])) if sup else None
+                norm = [normalize(v, vcfg) for v in opts]
+                agreed = next((opts[i] for i in range(len(opts)) if norm.count(norm[i]) >= 2), None)
+                if agreed is not None:
+                    c["text"], c["how"] = agreed if gm is None or normalize(gm, vcfg) != normalize(agreed, vcfg) else gm, "vote"
+                elif dcfg["disagreement"] == "pdf_then_gemini":
+                    c["text"], c["how"] = pdf_rule(c, c["readings"], d, reversed_pdf)
+                    flags.append({"r": c["r"], "c": c["c"], "kind": "rule", "note": c["how"]})
+                else:
+                    c["text"], c["how"] = gm, "unsure"
+                    flags.append({"r": c["r"], "c": c["c"], "kind": "cell", "note": "readers disagree"})
         if d is not None and (c["text"].strip() or d) and NUMERIC.match(c["text"] or "0"):
             if digits_key(c["text"]) not in (d, d[::-1]):
                 flags.append({"r": c["r"], "c": c["c"], "kind": "digits",
@@ -116,29 +151,63 @@ def decide_table(db: DB, t, vcfg: dict) -> dict:
             c["risky"] = True
     only = sum(1 for c in g["cells"] if c.get("how") == "gemini only")
     if only:
-        flags.append({"kind": "structure", "note": f"{only} cells were read by Gemini only (no cell box): compare them with the scan"})
+        flags.append({"kind": "gemini_only", "note": f"{only} cells were read by Gemini only: compare them with the scan"})
     flags += totals_flags(g)
-    strong = [f for f in flags if f["kind"] in ("cell", "digits", "total", "structure")]
-    return {"grid": g, "flags": flags, "clean": not strong, "dir": s.get("dir"), "support": s.get("support"),
-            "agree": s.get("agree")}
+    kinds = {f["kind"] for f in flags}
+    strong = kinds & {"cell", "digits", "total", "structure"}
+    acc = dcfg["accept"]
+    accept = None
+    if not strong:
+        if not kinds and acc["all_agree"]:
+            accept = "all sources agree"
+        elif kinds <= {"gemini_only", "rule"} and (acc["gemini_only_clean"] or "gemini_only" not in kinds) \
+                and (acc["rule_settled"] or "rule" not in kinds):
+            accept = " + ".join(x for x, k in (("Gemini-only cells, nothing else flagged", "gemini_only"),
+                                                 ("disputed cells settled by the PDF-then-Gemini rule", "rule"))
+                                if k in kinds) or "all sources agree"
+    return {"grid": g, "flags": flags, "clean": not strong, "accept": accept, "dir": s.get("dir"),
+            "support": s.get("support"), "agree": s.get("agree")}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("batch")
+    add_cfg_args(ap)
     a = ap.parse_args()
+    cfg = load_cfg(a.batch, a.sets)
     vcfg = yaml.safe_load(open(REPO / "config.yaml"))["vote"]
     db = DB(batch_dir(a.batch) / "tables.db")
-    n = clean = 0
+    n, by = 0, Counter()
+    auto_pages: dict[str, list] = {}
     for t in db.tables():
-        if t["status"] not in ("structured", "needs_review"):
+        if t["status"] not in ("structured", "needs_review", "auto_ok"):
             continue
-        d = decide_table(db, t, vcfg)
+        d = decide_table(db, t, vcfg, cfg["decide"])
         db.put(t["id"], "decided", True, d)
-        db.set_table(t["id"], status="needs_review", flags=d["flags"])
+        if d["accept"]:
+            final = {**d["grid"], "by": f"auto: {d['accept']}", "ts": time.time()}
+            db.set_table(t["id"], status="auto_ok", flags=d["flags"], final=final)
+            auto_pages.setdefault(t["page"], []).append(t["id"])
+        else:
+            db.set_table(t["id"], status="needs_review", flags=d["flags"])
         n += 1
-        clean += d["clean"]
-    print(f"decided {n} tables, {clean} clean (no flags)")
+        by[d["accept"] or "needs review"] += 1
+    # a random sample of fully accepted main pages still goes to a person
+    rc = cfg["review"]
+    full = sorted(p["id"] for p in db.pages() if not json.loads(p["rec"]).get("reserve") and p["id"] in auto_pages
+                  and all(r["status"] in ("auto_ok", "skipped", "not_table")
+                          for r in db.c.execute("SELECT status FROM tables WHERE page=?", (p["id"],))))
+    sample = random.Random(rc["sample_seed"]).sample(full, min(rc["sample_pages"], len(full)))
+    for pid in sample:
+        for tid in auto_pages[pid]:
+            t = db.table(tid)
+            fl = json.loads(t["flags"] or "[]") + [{"kind": "sample", "note": "random check of an accepted page"}]
+            db.set_table(tid, status="needs_review", flags=fl, final=None)
+    print(f"decided {n} tables:")
+    for k, v in by.most_common():
+        print(f"  {v:4d}  {k}")
+    print(f"  {len(sample)} accepted pages sent back to review as the random sample "
+          f"({sum(len(auto_pages[p]) for p in sample)} tables)")
 
 
 if __name__ == "__main__":

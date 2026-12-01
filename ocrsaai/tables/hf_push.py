@@ -1,8 +1,8 @@
 """Builds the Hugging Face dataset of a batch's exported tables (export.py output) and, with --push, uploads it
 to a PRIVATE dataset repo. One config per source, so Umm Al-Qura (personal, non-commercial) can be dropped alone.
 
-  uv run --with datasets --with pillow --with huggingface_hub python -m ocrsaai.tables.hf_push batch1 \
-      --repo OCRData/tables_batch1 [--push]
+  uv run --with datasets --with pillow --with huggingface_hub python -m ocrsaai.tables.hf_push batch2 \
+      --repo OCRData/tables_batch2 [--push]      # or ./tables.sh batch2 hf --repo ... [--push]
 """
 from __future__ import annotations
 
@@ -31,16 +31,16 @@ configs:
 ---
 # Arabic table labels, {batch}
 
-{len(rows)} tables from 100 pages ({n['gastat']} GASTAT, {n['ummalqura']} Umm Al-Qura), picked because base
+{len(rows)} tables from {len({r['page_id'] for r in rows})} pages ({n['gastat']} GASTAT, {n['ummalqura']} Umm Al-Qura), picked because base
 OvisOCR3 does badly on them (failure score from its own output against the PDF; its output is never a label).
 Each row: the table image (upright, full resolution), the page image, the table as HTML in its own reading
 direction, cells with spans, header flags and boxes, and source tags.
 
-**Labels:** structure from the PDF ruling lines, SLANeXt and Gemini 3.1 Pro; cell text from Gemini 3.1 Pro,
-Nuqta-4B and AIN-7B, checked against PDF digits. Every table was reviewed: by a person, or accepted under the
-reviewer's rules (all sources agree; Gemini-only tables without flagged cells; disputed cells take the reading
-that matches the PDF digits, else Gemini). `label_provenance.checked_by_person` says which. Charts the layout
-model mistook for tables were removed.
+**Labels:** structure from the PDF ruling lines, SLANeXt, Qwen3.5-9B and Gemini 3.1 Pro; cell text from
+Gemini 3.1 Pro, Nuqta-4B and AIN-7B, checked against PDF digits. Every table was checked by a person or
+accepted under the reviewer's rules (all sources agree; Gemini-only tables without flagged cells; disputed
+cells take the reading that matches the PDF digits, else Gemini). `label_provenance.checked_by_person` and
+`accepted_by` say which. Charts the layout model mistook for tables were removed.
 
 **Usage:** GASTAT: {USAGE_TEXT['attribution']} Umm Al-Qura: {USAGE_TEXT['personal_noncommercial']}
 Not official data of either source; labels may contain errors.

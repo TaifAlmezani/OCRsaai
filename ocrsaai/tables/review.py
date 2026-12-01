@@ -2,8 +2,7 @@
 filled in on the right. Only doubtful cells are coloured; a flagged cell offers each reader's version as a
 button. Everything is saved on every change.
 
-  uv run --with fastapi --with uvicorn --with opencv-python-headless --with numpy \
-      python -m ocrsaai.tables.review batch1 [--host 127.0.0.1] [--port 7870]
+  ./tables.sh batch2 review --no-login --reviewer T [--port 7870]
 
 From the MacBook:  ssh -L 7870:127.0.0.1:7870 wakeb   then open http://127.0.0.1:7870
 Login: REVIEW_USERS in .env ("name:password,..."); every save records who made it.
@@ -80,8 +79,9 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> Fas
         for p in db.pages():
             rec = json.loads(p["rec"])
             ts = list(db.c.execute("SELECT id, status, flags FROM tables WHERE page=?", (p["id"],)))
-            n_flags = sum(len([f for f in norm_flags(t["flags"]) if f.get("kind") != "check"]) for t in ts)
-            done = all(t["status"] in ("reviewed", "skipped") for t in ts) or p["status"] == "skipped"
+            n_flags = sum(len([f for f in norm_flags(t["flags"]) if f.get("kind") not in ("check", "rule", "gemini_only")])
+                          for t in ts if t["status"] not in ("auto_ok", "not_table", "skipped"))
+            done = all(t["status"] in ("reviewed", "skipped", "auto_ok", "not_table") for t in ts) or p["status"] == "skipped"
             out.append({"id": p["id"], "kind": rec.get("kind"), "reserve": bool(rec.get("reserve")),
                         "tables": len(ts), "flags": n_flags, "done": done, "status": p["status"]})
         out.sort(key=lambda r: (r["reserve"], r["done"], r["flags"], r["id"]))
