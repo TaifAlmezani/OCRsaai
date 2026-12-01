@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Table review</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root { --bg:#f5f6f8; --panel:#fff; --ink:#1b2330; --ink2:#5a6474; --rule:#d8dde5; --accent:#2b59c3;
+  --flag:#fff3bf; --bad:#ffd9d3; --badink:#a3271a; --ok:#e3f4ea; --sel:#2b59c3; }
+* { box-sizing: border-box; }
+body { margin:0; font: 14px/1.5 "Segoe UI", Tahoma, system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+header { display:flex; gap:16px; align-items:center; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--rule); position:sticky; top:0; z-index:5; flex-wrap:wrap; }
+header b { font-size:15px; }
+.prog { flex:1; min-width:160px; height:8px; background:var(--bg); border-radius:4px; overflow:hidden; }
+.prog > div { height:100%; background:var(--accent); }
+main { display:grid; grid-template-columns: minmax(280px, 38%) 1fr; gap:16px; padding:16px; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+.card { background:var(--panel); border:1px solid var(--rule); border-radius:10px; padding:12px; min-width:0; }
+.left { display:grid; gap:12px; align-content:start; position:sticky; top:64px; max-height:calc(100vh - 80px); overflow:auto; }
+.imgwrap { position:relative; }
+.imgwrap img { width:100%; display:block; border-radius:6px; border:1px solid var(--rule); }
+.box { position:absolute; border:2px solid #8a94a6; border-radius:3px; cursor:pointer; }
+.box.cur { border-color:var(--accent); background:rgba(43,89,195,.08); }
+.cellbox { position:absolute; border:2px solid #e8590c; background:rgba(232,89,12,.12); pointer-events:none; }
+.meta { color:var(--ink2); font-size:13px; }
+.toolbar { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; }
+button { font:inherit; padding:6px 12px; border-radius:8px; border:1px solid var(--rule); background:var(--panel); cursor:pointer; }
+button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+button:focus-visible, [contenteditable]:focus { outline:2px solid var(--accent); outline-offset:1px; }
+kbd { font: 12px ui-monospace, monospace; background:var(--bg); border:1px solid var(--rule); border-radius:4px; padding:0 4px; }
+.tscroll { overflow:auto; max-height:62vh; border:1px solid var(--rule); border-radius:8px; }
+table.g { border-collapse:collapse; font-size:14px; font-variant-numeric: tabular-nums; }
+table.g td, table.g th { border:1px solid var(--rule); padding:4px 8px; min-width:40px; vertical-align:middle; }
+table.g th { background:#eef1f6; font-weight:600; }
+table.g .f-cell { background:var(--flag); }
+table.g .f-digits, table.g .f-total { background:var(--bad); color:var(--badink); }
+table.g .risky { box-shadow: inset 0 0 0 1px #c99a00; }
+table.g .sel { outline:2px solid var(--sel); outline-offset:-2px; }
+table.g .done { }
+.panel { display:grid; gap:8px; }
+.chips { display:flex; flex-wrap:wrap; gap:6px; }
+.chip { padding:4px 10px; border-radius:14px; border:1px solid var(--rule); cursor:pointer; background:var(--bg); direction:rtl; }
+.chip small { color:var(--ink2); margin-inline-start:6px; direction:ltr; }
+.flags { display:flex; flex-wrap:wrap; gap:6px; }
+.pill { font-size:12px; padding:2px 8px; border-radius:10px; background:var(--bg); border:1px solid var(--rule); }
+.pill.bad { background:var(--bad); color:var(--badink); border-color:transparent; }
+.pill.warn { background:var(--flag); border-color:transparent; }
+.pill.ok { background:var(--ok); border-color:transparent; }
+canvas#zoom { max-width:100%; border:1px solid var(--rule); border-radius:6px; background:#fff; }
+textarea { width:100%; font:inherit; min-height:48px; border:1px solid var(--rule); border-radius:8px; padding:6px; }
+.status { font-size:13px; color:var(--ink2); }
+.tabs { display:flex; gap:6px; flex-wrap:wrap; }
+.tabs button.cur { border-color:var(--accent); color:var(--accent); font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <b>Table review</b>
+  <span id="pageinfo" class="meta"></span>
+  <div class="prog" title="pages done"><div id="progbar" style="width:0"></div></div>
+  <span id="progtext" class="meta"></span>
+  <button id="prev">◀ Page</button><button id="next">Page ▶</button>
+</header>
+<main>
+  <section class="left">
+    <div class="card"><div class="imgwrap" id="pagewrap"><img id="pageimg" alt="page"></div>
+      <div class="meta" id="reason"></div></div>
+    <div class="card"><div class="meta">Selected cell on the scan</div><canvas id="zoom" width="600" height="140"></canvas></div>
+    <div class="card"><div class="imgwrap" id="cropwrap"><img id="cropimg" alt="table"></div></div>
+  </section>
+  <section class="card">
+    <div class="tabs" id="tabs"></div>
+    <div class="toolbar">
+      <button class="primary" id="accept" title="Ctrl+Enter">Accept table <kbd>Ctrl ↵</kbd></button>
+      <button id="nextflag" title="Tab">Next flagged cell <kbd>Tab</kbd></button>
+      <button id="flip" title="Alt+D">Flip direction <kbd>Alt D</kbd></button>
+      <button id="header" title="Alt+H">Header row on/off <kbd>Alt H</kbd></button>
+      <button id="skiptable">Skip table</button>
+      <button id="skippage">Skip page</button>
+    </div>
+    <div class="flags" id="flags"></div>
+    <div class="status" id="savestate"></div>
+    <div class="tscroll"><table class="g" id="grid"></table></div>
+    <div class="panel" style="margin-top:10px">
+      <div class="meta" id="cellinfo">Click a cell. Coloured cells need a look: yellow = readers disagree, red = digits or a total do not match the PDF, thin gold edge = brackets, %, dashes or separators.</div>
+      <div class="chips" id="chips"></div>
+      <label class="meta" for="note">Note on this table (structure problems, wrong box, anything for me to fix)</label>
+      <textarea id="note"></textarea>
+    </div>
+  </section>
+</main>
+<script>
+let queue = [], qi = 0, page = null, ti = 0, sel = null, saveTimer = null;
+const $ = id => document.getElementById(id);
+const api = (u, o) => fetch(u, o).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
+const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+
+async function loadQueue(goto) {
+  queue = await api("/api/queue");
+  const main = queue.filter(p => !p.reserve), done = main.filter(p => p.done).length;
+  $("progbar").style.width = (100 * done / Math.max(1, main.length)) + "%";
+  $("progtext").textContent = `${done} of ${main.length} pages done`;
+  if (goto !== undefined) qi = goto;
+  else { const i = queue.findIndex(p => !p.done); qi = i < 0 ? 0 : i; }
+  await loadPage();
+}
+async function loadPage() {
+  page = await api("/api/page/" + encodeURIComponent(queue[qi].id));
+  ti = Math.max(0, page.tables.findIndex(t => t.status !== "reviewed" && t.status !== "skipped"));
+  $("pageinfo").textContent = `${qi + 1}/${queue.length} · ${page.id}${page.reserve ? " · reserve" : ""}`;
+  $("reason").textContent = `${page.kind}: ${page.reason || ""}`;
+  $("pageimg").src = "/img/page/" + encodeURIComponent(page.id);
+  $("pageimg").onload = drawBoxes;
+  renderTable();
+}
+function cur() { return page.tables[ti]; }
+function drawBoxes() {
+  document.querySelectorAll("#pagewrap .box").forEach(e => e.remove());
+  const img = $("pageimg"), s = img.clientWidth / page.size[0];
+  page.tables.forEach((t, i) => {
+    const d = document.createElement("div");
+    d.className = "box" + (i === ti ? " cur" : "");
+    const [x0, y0, x1, y1] = t.box;
+    Object.assign(d.style, {left: x0 * s + "px", top: y0 * s + "px", width: (x1 - x0) * s + "px", height: (y1 - y0) * s + "px"});
+    d.onclick = () => { ti = i; renderTable(); };
+    $("pagewrap").appendChild(d);
+  });
+}
+function flagsFor(c) { return (cur().flags || []).filter(f => f.r === c.r && f.c === c.c); }
+function renderTable() {
+  const t = cur();
+  $("tabs").innerHTML = page.tables.map((x, i) => `<button class="${i === ti ? "cur" : ""}" data-i="${i}">Table ${i + 1} ${x.status === "reviewed" ? "✓" : x.status === "skipped" ? "–" : ""}</button>`).join("");
+  $("tabs").querySelectorAll("button").forEach(b => b.onclick = () => { ti = +b.dataset.i; renderTable(); });
+  $("cropimg").src = "/img/table/" + encodeURIComponent(t.id);
+  drawBoxes();
+  const g = t.grid;
+  $("note").value = (g && g.note) || "";
+  const pf = (t.flags || []).filter(f => f.r === undefined);
+  $("flags").innerHTML = pf.map(f => `<span class="pill bad">${esc(f.note)}</span>`).join("") +
+    `<span class="pill ${t.clean ? "ok" : "warn"}">${t.clean ? "no flags" : (t.flags || []).filter(f => f.r !== undefined).length + " flagged cells"}</span>` +
+    `<span class="pill">${t.dir === "rtl" ? "right to left" : "left to right"}</span>` +
+    (t.status === "reviewed" ? `<span class="pill ok">accepted</span>` : "");
+  if (!g || !g.cells) { $("grid").innerHTML = `<tr><td>No table could be read: ${esc(t.error || "")}. Skip it or note what is wrong.</td></tr>`; return; }
+  $("grid").dir = t.dir === "rtl" ? "rtl" : "ltr";
+  const rows = {};
+  g.cells.forEach((c, i) => (rows[c.r] = rows[c.r] || []).push([c, i]));
+  let html = "";
+  Object.keys(rows).map(Number).sort((a, b) => a - b).forEach(r => {
+    html += "<tr>" + rows[r].sort((a, b) => a[0].c - b[0].c).map(([c, i]) => {
+      const fl = flagsFor(c), cls = [...fl.map(f => "f-" + f.kind), c.risky ? "risky" : ""].join(" ");
+      const tag = c.th ? "th" : "td";
+      return `<${tag} data-i="${i}" class="${cls}" contenteditable="true"${c.rs > 1 ? ` rowspan="${c.rs}"` : ""}${c.cs > 1 ? ` colspan="${c.cs}"` : ""}>${esc(c.text)}</${tag}>`;
+    }).join("") + "</tr>";
+  });
+  $("grid").innerHTML = html;
+  $("grid").querySelectorAll("[data-i]").forEach(el => {
+    el.onfocus = () => select(+el.dataset.i);
+    el.oninput = () => { g.cells[+el.dataset.i].text = el.textContent; g.cells[+el.dataset.i].edited = true; queueSave(); };
+  });
+  sel = null; $("chips").innerHTML = "";
+}
+function select(i) {
+  const t = cur(), c = t.grid.cells[i];
+  document.querySelectorAll("#grid .sel").forEach(e => e.classList.remove("sel"));
+  const el = $("grid").querySelector(`[data-i="${i}"]`); if (el) el.classList.add("sel");
+  sel = i;
+  const fl = flagsFor(c);
+  $("cellinfo").innerHTML = `Row ${c.r + 1}, column ${c.c + 1}` + (c.how ? ` · decided by ${esc(c.how)}` : "") +
+    (fl.length ? " · " + fl.map(f => `<b>${esc(f.note)}</b>`).join(" · ") : "");
+  const rd = c.readings || {}, seen = new Map();
+  for (const [k, v] of Object.entries(rd)) { if (v === null || v === undefined) continue; const key = v.trim(); seen.set(key, (seen.get(key) ? seen.get(key) + ", " : "") + k); }
+  $("chips").innerHTML = [...seen].map(([v, who]) => `<span class="chip" data-v="${esc(v)}">${esc(v) || "(empty)"}<small>${esc(who)}</small></span>`).join("");
+  $("chips").querySelectorAll(".chip").forEach(ch => ch.onclick = () => {
+    c.text = ch.dataset.v; c.edited = true; el.textContent = c.text; queueSave(); nextFlag();
+  });
+  drawZoom(c);
+}
+function drawZoom(c) {
+  const img = $("cropimg"), cv = $("zoom"), ctx = cv.getContext("2d");
+  document.querySelectorAll("#cropwrap .cellbox").forEach(e => e.remove());
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!c.box || !img.naturalWidth) return;
+  const [x0, y0, x1, y1] = c.box, pad = 6, w = x1 - x0 + 2 * pad, h = y1 - y0 + 2 * pad;
+  const s = Math.min(cv.width / w, 3);
+  cv.height = Math.min(220, Math.max(40, h * s));
+  ctx.drawImage(img, x0 - pad, y0 - pad, w, h, 0, 0, w * s, h * s);
+  const k = img.clientWidth / img.naturalWidth, d = document.createElement("div");
+  d.className = "cellbox";
+  Object.assign(d.style, {left: x0 * k + "px", top: y0 * k + "px", width: (x1 - x0) * k + "px", height: (y1 - y0) * k + "px"});
+  $("cropwrap").appendChild(d);
+}
+function nextFlag(back) {
+  const t = cur(); if (!t.grid) return;
+  const order = t.grid.cells.map((c, i) => [c, i]).sort((a, b) => a[0].r - b[0].r || a[0].c - b[0].c);
+  const flagged = order.filter(([c]) => flagsFor(c).length || c.risky).map(([, i]) => i);
+  if (!flagged.length) { $("accept").focus(); return; }
+  const pos = flagged.indexOf(sel);
+  const nxt = flagged[(pos + (back ? -1 : 1) + flagged.length) % flagged.length];
+  $("grid").querySelector(`[data-i="${nxt}"]`).focus();
+}
+function queueSave(action) {
+  clearTimeout(saveTimer);
+  $("savestate").textContent = "Saving…";
+  saveTimer = setTimeout(() => save(action || "save"), action ? 0 : 600);
+}
+async function save(action, extra = {}) {
+  const t = cur();
+  if (t.grid) t.grid.note = $("note").value;
+  const r = await api("/api/table/" + encodeURIComponent(t.id), {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({action, grid: t.grid, dir: t.dir, ...extra})});
+  t.status = r.status;
+  $("savestate").textContent = "Saved " + new Date().toLocaleTimeString();
+}
+async function accept() {
+  clearTimeout(saveTimer); await save("accept");
+  const nextT = page.tables.findIndex(x => x.status !== "reviewed" && x.status !== "skipped");
+  if (nextT >= 0) { ti = nextT; renderTable(); } else { await loadQueue(); }
+}
+function flip() {
+  const t = cur(); if (!t.grid) return;
+  const n = t.grid.n_cols || Math.max(...t.grid.cells.map(c => c.c + c.cs));
+  t.grid.cells.forEach(c => c.c = n - c.c - c.cs);
+  (t.flags || []).forEach(f => { if (f.c !== undefined) { const cell = t.grid.cells.find(x => x.r === f.r); } });
+  t.dir = t.dir === "rtl" ? null : "rtl"; t.grid.dir = t.dir; t.grid.flipped = !t.grid.flipped;
+  t.flags = (t.flags || []).filter(f => f.r === undefined);  // cell flags no longer line up after a flip
+  queueSave(); renderTable();
+}
+function toggleHeader() {
+  const t = cur(); if (sel === null || !t.grid) return;
+  const r = t.grid.cells[sel].r, rowCells = t.grid.cells.filter(c => c.r === r), on = !rowCells.every(c => c.th);
+  rowCells.forEach(c => c.th = on); queueSave(); renderTable();
+}
+$("accept").onclick = accept;
+$("nextflag").onclick = () => nextFlag();
+$("flip").onclick = flip;
+$("header").onclick = toggleHeader;
+$("note").oninput = () => queueSave();
+$("skiptable").onclick = async () => { const why = prompt("Why skip this table?"); if (why === null) return; await save("skip", {reason: why}); await accept(); };
+$("skippage").onclick = async () => { const why = prompt("Why skip this page? A reserve page takes its place."); if (why === null) return;
+  await api("/api/page/" + encodeURIComponent(page.id), {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "skip", note: why})}); await loadQueue(); };
+$("prev").onclick = () => { qi = (qi - 1 + queue.length) % queue.length; loadPage(); };
+$("next").onclick = () => { qi = (qi + 1) % queue.length; loadPage(); };
+document.addEventListener("keydown", e => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); accept(); }
+  else if (e.key === "Tab" && document.activeElement.closest && document.activeElement.closest("#grid, body")) {
+    if (document.activeElement.id === "note") return;
+    e.preventDefault(); nextFlag(e.shiftKey);
+  }
+  else if (e.altKey && (e.key === "d" || e.key === "D" || e.code === "KeyD")) { e.preventDefault(); flip(); }
+  else if (e.altKey && (e.key === "h" || e.key === "H" || e.code === "KeyH")) { e.preventDefault(); toggleHeader(); }
+});
+window.addEventListener("resize", drawBoxes);
+loadQueue();
+</script>
+</body>
+</html>
