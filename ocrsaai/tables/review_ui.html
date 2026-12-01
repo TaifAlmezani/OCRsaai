@@ -30,7 +30,8 @@ button:focus-visible, [contenteditable]:focus { outline:2px solid var(--accent);
 kbd { font: 12px ui-monospace, monospace; background:var(--bg); border:1px solid var(--rule); border-radius:4px; padding:0 4px; }
 .tscroll { overflow:auto; max-height:62vh; border:1px solid var(--rule); border-radius:8px; }
 table.g { border-collapse:collapse; font-size:14px; font-variant-numeric: tabular-nums; }
-table.g td, table.g th { border:1px solid var(--rule); padding:4px 8px; min-width:40px; vertical-align:middle; }
+table.g td, table.g th { border:1px solid var(--rule); padding:4px 8px; min-width:40px; vertical-align:middle; unicode-bidi: plaintext; }
+/* plaintext: each cell shows its text in its own direction, so -0.27 reads -0.27 inside a right-to-left table */
 table.g th { background:#eef1f6; font-weight:600; }
 table.g .f-cell { background:var(--flag); }
 table.g .f-digits, table.g .f-total { background:var(--bad); color:var(--badink); }
@@ -39,7 +40,7 @@ table.g .sel { outline:2px solid var(--sel); outline-offset:-2px; }
 table.g .done { }
 .panel { display:grid; gap:8px; }
 .chips { display:flex; flex-wrap:wrap; gap:6px; }
-.chip { padding:4px 10px; border-radius:14px; border:1px solid var(--rule); cursor:pointer; background:var(--bg); direction:rtl; }
+.chip { padding:4px 10px; border-radius:14px; border:1px solid var(--rule); cursor:pointer; background:var(--bg); unicode-bidi: plaintext; }
 .chip small { color:var(--ink2); margin-inline-start:6px; direction:ltr; }
 .flags { display:flex; flex-wrap:wrap; gap:6px; }
 .pill { font-size:12px; padding:2px 8px; border-radius:10px; background:var(--bg); border:1px solid var(--rule); }
@@ -96,10 +97,13 @@ const api = (u, o) => fetch(u, o).then(r => { if (!r.ok) throw new Error(r.statu
 const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 
 async function loadQueue(goto) {
-  queue = await api("/api/queue");
-  const main = queue.filter(p => !p.reserve), done = main.filter(p => p.done).length;
+  const all = await api("/api/queue");
+  const main = all.filter(p => !p.reserve), done = main.filter(p => p.done).length;
+  // only pages that still need you; finished pages are left out (open /?all to see them)
+  queue = location.search.includes("all") ? all : all.filter(p => !p.done);
+  if (!queue.length) queue = all;
   $("progbar").style.width = (100 * done / Math.max(1, main.length)) + "%";
-  $("progtext").textContent = `${done} of ${main.length} pages done`;
+  $("progtext").textContent = `${done} of ${main.length} pages done · ${main.length - done} left`;
   if (goto !== undefined) qi = goto;
   else { const i = queue.findIndex(p => !p.done); qi = i < 0 ? 0 : i; }
   await loadPage();
