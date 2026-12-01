@@ -77,6 +77,10 @@ def decide_table(db: DB, t, vcfg: dict) -> dict:
     sup = "pdfgrid" in (s.get("support") or [])
     ra = (db.get(t["id"], "cellsA") or {}).get("data") or {}
     rb = (db.get(t["id"], "cellsB") or {}).get("data") or {}
+    support = s.get("support") or []
+    # when the cell boxes came from a grid that did not agree with Gemini, the local readers may have read the
+    # wrong region: their readings may confirm Gemini but never replace it
+    confirm_only = support == ["gemini"]
     flags = [{"kind": "structure", "note": f} for f in s.get("flags", [])]
     for c in g["cells"]:
         key = f"{c['r']},{c['c']}"
@@ -85,9 +89,16 @@ def decide_table(db: DB, t, vcfg: dict) -> dict:
         if settled_without_gpu(c, pdf, sup):
             c["text"], c["how"] = gm, "gemini+pdf"
         else:
-            opts = [v for v in (gm, ra.get(key), rb.get(key)) if v is not None]
+            loc = [v for v in (ra.get(key), rb.get(key)) if v is not None]
+            # a reading far longer than Gemini's comes from a box that covers more than this cell
+            loc = [v for v in loc if not (gm.strip() and len(v.strip()) > 2.5 * len(gm.strip()) + 4)]
+            opts = [v for v in [gm] + loc if v is not None]
             if len(opts) == 1:
                 c["text"], c["how"] = gm, "gemini only"
+                continue
+            if confirm_only:
+                same = any(normalize(v, vcfg) == normalize(gm, vcfg) for v in loc)
+                c["text"], c["how"] = gm, ("vote" if same else "gemini only")
                 continue
             norm = [normalize(v, vcfg) for v in opts]
             agreed = next((opts[i] for i in range(len(opts)) if norm.count(norm[i]) >= 2), None)

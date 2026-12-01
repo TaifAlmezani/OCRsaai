@@ -39,17 +39,17 @@ def norm_flags(raw: str | None) -> list[dict]:
     return out
 
 
-def make_app(batch: str) -> FastAPI:
+def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> FastAPI:
     bd = batch_dir(batch)
     db = DB(bd / "tables.db")
     cache = bd / "review" / "img"
     cache.mkdir(parents=True, exist_ok=True)
-    users = dict(u.split(":", 1) for u in os.environ.get("REVIEW_USERS", "").split(",") if ":" in u)
+    users = {} if no_login else dict(u.split(":", 1) for u in os.environ.get("REVIEW_USERS", "").split(",") if ":" in u)
     app = FastAPI()
 
     def who(cred: HTTPBasicCredentials | None = Depends(security)) -> str:
         if not users:
-            return "local"
+            return reviewer
         if cred and cred.username in users and secrets.compare_digest(cred.password, users[cred.username]):
             return cred.username
         raise HTTPException(401, headers={"WWW-Authenticate": "Basic"})
@@ -151,9 +151,13 @@ def main() -> None:
     ap.add_argument("batch")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7870)
+    ap.add_argument("--no-login", action="store_true", help="only with --host 127.0.0.1 (reached through an SSH tunnel)")
+    ap.add_argument("--reviewer", default="local", help="name saved with every label when there is no login")
     a = ap.parse_args()
+    if a.no_login and a.host not in ("127.0.0.1", "localhost"):
+        raise SystemExit("--no-login is only allowed on 127.0.0.1")
     import uvicorn
-    uvicorn.run(make_app(a.batch), host=a.host, port=a.port, log_level="warning")
+    uvicorn.run(make_app(a.batch, a.no_login, a.reviewer), host=a.host, port=a.port, log_level="warning")
 
 
 if __name__ == "__main__":
