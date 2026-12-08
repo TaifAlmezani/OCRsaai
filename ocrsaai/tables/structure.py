@@ -14,6 +14,14 @@ Cell boxes come from a grid that agrees with the chosen one when possible; grid.
 they do, and decide.py lets Nuqta/AIN only confirm Gemini when they do not.
 Direction: right to left unless the pick step saw a mostly Latin table; Gemini's own dir is a second opinion
 and a disagreement is flagged (one key in review).
+Per-table hints (R3 pages, whose row has table_dirs {"<k>": "rtl" | "ltr" | "unsure"}): rtl or ltr is the
+direction, and a different Gemini dir gets the same flag; unsure takes Gemini's dir as the proposal with the flag
+"direction: no layout signal, Gemini proposes <dir>; confirm on the image" (rtl when Gemini has no answer).
+Every source grid is brought to the chosen direction before grids are compared: Gemini and Qwen by their own
+dir, the table model (left to right) when the choice is rtl, and the PDF grid by the direction it was built with
+(grid.dir); when that differs, the stored pdfgrid result is replaced by its mirror, so the PDF digits that
+cells.py and decide.py look up by slot stay in the chosen order. The grid's dir is then "rtl" or "ltr" (old
+pages keep "rtl" or null), and it keeps Gemini's cell lines and caption when Gemini's text is used.
 Writes source "structure": {dir, grid (with text from Gemini where it fits, cell boxes in crop pixels),
 agree, sources, flags}; table status -> "structured" or "needs_qwen".
 """
@@ -25,6 +33,7 @@ import json
 from . import grid
 from .common import add_cfg_args, batch_dir, load_cfg
 from .db import DB
+from .pdfgrid import table_hint
 from .pdftext import digits_key
 
 
@@ -96,6 +105,10 @@ def merge_text(base: dict, gem: dict | None) -> dict:
         if g:
             c["text"], c["th"] = g["text"], g["th"]
             c["gemini"] = g["text"]
+            if g.get("lines"):
+                c["lines"] = g["lines"]
+            else:
+                c.pop("lines", None)
     return out
 
 
@@ -114,23 +127,40 @@ QWEN = True        # qwen.enabled: ask Qwen when the others do not settle the gr
 QWEN_SCANS = True  # qwen.scans: also on scans, where only Gemini and the table model exist
 
 
+def own_hint(rec: dict, t) -> str | None:
+    """The table's entry in the page row's table_dirs, or None on pages without per-table hints."""
+    dirs = rec.get("table_dirs")
+    return dirs.get(str(t["k"])) if dirs and t is not None else None
+
+
 def decide(t, rec: dict, src: dict, qwen_tried: bool = False) -> dict:
     flags = []
+    own = own_hint(rec, t)
     want = "ltr" if rec.get("direction_hint") == "ltr" else "rtl"
     gem = src.get("gemini")
+    gdir = ("rtl" if gem.get("dir") == "rtl" else "ltr") if gem else None
+    if own in ("rtl", "ltr"):
+        want = own
+    elif own is not None:
+        want = gdir or "rtl"
+        flags.append(f"direction: no layout signal, Gemini proposes {gdir}; confirm on the image" if gdir else
+                     "direction: no layout signal and no Gemini answer, rtl proposed; confirm on the image")
+    gdir_out = want if own is not None or want == "rtl" else None
     if gem:
-        gdir = "rtl" if gem.get("dir") == "rtl" else "ltr"
         if gdir != want:
             flags.append(f"direction: Gemini says {gdir}, page check says {want}")
             gem = grid.mirror(gem)
-        gem["dir"] = want if want == "rtl" else None
+        gem["dir"] = gdir_out
     pdf = src.get("pdfgrid")
+    if pdf and ("rtl" if pdf.get("dir") == "rtl" else "ltr") != want:
+        pdf = grid.mirror(pdf)
+        pdf["dir"] = want
     if gem and pdf:
         # a uniform grid looks the same mirrored, so check the direction with the digits under each cell
         same, mir = digit_matches(gem, pdf), digit_matches(grid.mirror(gem), pdf)
         if mir > same + 2 and mir >= 0.6 * max(1, sum(1 for c in pdf["cells"] if c.get("digits"))):
             gem = grid.mirror(gem)
-            gem["dir"] = want if want == "rtl" else None
+            gem["dir"] = gdir_out
             flags.append("direction: Gemini wrote the columns in the opposite order; turned round using the PDF digits")
     tsr = src.get("tsr")
     if tsr and want == "rtl":
@@ -199,7 +229,9 @@ def decide(t, rec: dict, src: dict, qwen_tried: bool = False) -> dict:
         g, box_src, box_ok = with_boxes(pick, [pick])
         flags.append(f"structure: sources disagree ({', '.join(names)}), showing {pick}")
         support = [pick]
-    g["dir"] = "rtl" if want == "rtl" else None
+    if "gemini" in support and have["gemini"].get("caption"):
+        g["caption"] = have["gemini"]["caption"]
+    g["dir"] = want if own is not None else ("rtl" if want == "rtl" else None)
     g["box_source"], g["box_agrees"] = box_src, box_ok
     g = grid.from_cells(g)
     if g["problems"]:
@@ -229,14 +261,19 @@ def main() -> None:
             continue
         rec = json.loads(db.page(t["page"])["rec"])
         box, scale = json.loads(t["box"]), t["scale"]
+        own = own_hint(rec, t)
         src = {}
         for name in ("pdfgrid", "gemini", "tsr", "qwen"):
             r = db.get(t["id"], name)
             if r and r["ok"] and r["data"]:
                 g = r["data"]["grid"] if "grid" in r["data"] else r["data"]
-                src[name] = to_crop_boxes(g, box, scale, t["rotation"] or 0,
-                                          rec.get("direction_hint") != "ltr") if name == "pdfgrid" else g
+                rtl = g.get("dir") == "rtl" if own is not None else table_hint(rec, t["k"]) != "ltr"
+                src[name] = to_crop_boxes(g, box, scale, t["rotation"] or 0, rtl) if name == "pdfgrid" else g
         d = decide(t, rec, src, qwen_tried=db.get(t["id"], "qwen") is not None)
+        pr = db.get(t["id"], "pdfgrid")
+        if own is not None and d.get("dir") and pr and pr["ok"] and pr["data"] and \
+                ("rtl" if pr["data"].get("dir") == "rtl" else "ltr") != d["dir"]:
+            db.put(t["id"], "pdfgrid", True, {**grid.mirror(pr["data"]), "dir": d["dir"]}, seconds=pr["seconds"])
         db.put(t["id"], "structure", d["status"] == "structured", d, error=d.get("error", ""))
         db.set_table(t["id"], status=d["status"], flags=d.get("flags", []))
         key = d["status"] + ("/" + "+".join(d.get("support", [])) if d.get("support") else "")

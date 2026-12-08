@@ -1,0 +1,443 @@
+"""Picks the pages of an R3 batch (DATA_REQUEST v6.2, R3) from the R3 inventory (r3_inventory.py), by kinds of
+table and counts set in the batch config (r3_pick section), and writes the batch's pages.jsonl.
+
+  python -m ocrsaai.tables.r3_pick <batch>            # pages.jsonl and pick_report.md
+  python -m ocrsaai.tables.r3_pick <batch> --sheets   # contact sheets of every picked table, 20 per sheet
+
+Settings (r3_pick): seed; kinds, each [name, source, tables wanted, filter]; max_per_pdf (default 2);
+max_tables_per_page (default 3); max_rows and max_cols (size caps of the kind's own table, default 45 and 14);
+exclude_batches (pages of these batches are never picked; batch1 always); skip_pages (page ids left out by hand,
+e.g. after the eye check of the contact sheets); fallback {kind: kind} (who gets the places of a kind that cannot
+be filled; default the nearest kind in the list with the same source).
+
+Direction hint per table, from the inventory's dir_guess (a person confirms every direction later): rtl when the
+guess is rtl (right 20 of 20 in the eye check); ltr only when the guess is ltr and a year column, a serial column
+(from 1, or headed م / No.) or an index column on the left voted for it (right 5 of 5 for years); everything else
+is unsure (a label column on the left alone was right 0 of 11; unsure tables were right to left 18 of 20). A
+number sequence that does not start at 1 is not counted as a serial column. The reasons go in table_dir_why.
+Eye check of the r3p1 picks (four contact-sheet rounds): every year-column table was ltr; a serial or index column
+on the left fired mostly on GASTAT tables of contents (the page-number column on the left; 11 of 11 were really
+right to left), so GASTAT ltr_serial picks need the contact sheet before they are kept.
+
+Filters (a page is picked for the kind of one of its tables, the kind's own table): ltr_years and ltr_serial (the
+ltr hint and its signal), mirror (label columns on both sides and bilingual), rtl_styled (rtl hint, column_fill
+or cell_highlight), rtl_spans (rtl hint, has_spans or multi_header), rtl_arabic_digits (rtl hint, 5 or more
+Arabic-Indic digits, the inventory's own count), scan (no text layer under the box). The kind's own table must
+have no inventory error, under half of its box marked chart or image by the layout model, upright glyphs (orient
+"0", or none known), and at most max_rows rows (grid rows or text lines) and max_cols columns.
+A page is never picked when it is in batch1, an excluded batch or skip_pages, has more than max_tables_per_page
+table boxes, has a table with an inventory error or sideways glyphs, has a PDF /Rotate (no PDF grid, no glyph
+direction), its boxes are not in crops.py's order, or filters.render_problem fires on its image.
+All deduped table boxes of a picked page are kept in crops.py's order, so table k is the inventory's k (chart
+boxes too: Gemini's not-a-table answer handles them). Kinds are filled in list order; inside a kind the pages are
+shuffled (random.Random(f"{seed}:{kind name}")) and the PDFs take turns; pages in skip_pages are passed over
+in that order, so a re-pick with more skipped pages replaces only those (and what they displace). At most
+max_per_pdf pages per PDF over the whole batch. A page counts its tables that fit the kind towards the kind's
+wanted number.
+
+GASTAT pages that are not rendered yet are rendered as the pool was (pypdfium2, scale 200/72, no extra rotation;
+data_sources/pick_by_layout.py) to DATA_ROOT/tables/r3/pages/<page id>.png, and their source tags come from
+DATA_ROOT/doc9_gastat/manifest.jsonl (matched by PDF stem). A render whose aspect differs from the layout
+scan's is refused. Nothing is written into DATA_ROOT/mining/.
+
+Row of pages.jsonl: the fields of pick.row_for without direction_hint (id, source, pdf, page, kind, reason,
+n_tables, rotation, scan, layout_wh, tables_layout, dropped_boxes [], src) plus image, table_dirs {"<k>": "rtl" |
+"ltr" | "unsure"}, table_dir_why {"<k>": [reasons]}, table_inventory {"<k>": inventory row with styled = its
+style list}, group, group_name and split (r3_export.group_of, split_of with record=False).
+pick_report.md counts pages and tables per kind and every table on the picked pages by what the inventory says.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+from collections import Counter, defaultdict
+from pathlib import Path
+from types import SimpleNamespace
+
+from . import filters, r3_export
+from .common import DATA, SOURCES, add_cfg_args, batch_dir, load_cfg, load_pages, read_jsonl, write_jsonl
+from .r3_inventory import OUT, crop_order, page_id
+
+PAGES = DATA / "tables" / "r3" / "pages"
+DPI = 200
+SRC_KEYS = ("usage", "official", "notice", "notice_ar", "page_url", "source_url", "title", "issue", "date",
+            "source_name")
+LTR_YEARS = {"year column on the left -> ltr"}
+LTR_SERIAL = {"serial column on the left -> ltr", "serial column (header م/No.) on the left -> ltr",
+              "index column (numbers or codes going up) on the left -> ltr"}
+DROP = ("tid", "pid", "source", "pdf", "page", "page_id", "group", "sample", "weight", "layout_wh", "seconds",
+        "page_seconds", "in_batch1", "in_batch2", "rotation")
+DEFAULTS = {"max_per_pdf": 2, "max_tables_per_page": 3, "max_rows": 45, "max_cols": 14, "exclude_batches": [],
+            "skip_pages": [], "fallback": {}}
+
+
+def hint(r: dict) -> tuple[str, list[str], str | None]:
+    """(direction hint, reasons, ltr signal "years" or "serial")."""
+    ev = list(r.get("dir_evidence") or [])
+    g = r.get("dir_guess")
+    if g == "rtl":
+        return "rtl", [f"inventory guess rtl: {e}" for e in ev], None
+    if g == "ltr":
+        if LTR_YEARS & set(ev):
+            return "ltr", [f"inventory guess ltr: {e}" for e in ev], "years"
+        if LTR_SERIAL & set(ev):
+            return "ltr", [f"inventory guess ltr: {e}" for e in ev], "serial"
+        return "unsure", ["inventory guessed ltr without a year, serial or index column on the left (a label column "
+                          "alone was right 0 of 11)"] + ev, None
+    return "unsure", [f"inventory: {e}" for e in ev] or ["inventory: no signal"], None
+
+
+def is_mirror(r: dict) -> bool:
+    return bool(r.get("stub_both") and r.get("bilingual"))
+
+
+def styled_new(r: dict) -> bool:
+    return bool({"column_fill", "cell_highlight"} & set(r.get("style") or []))
+
+
+def spans(r: dict) -> bool:
+    return bool(r.get("has_spans") or r.get("multi_header"))
+
+
+def ar_digits(r: dict) -> bool:
+    return (r.get("ar_digits") or 0) >= 5
+
+
+FILTERS = {
+    "ltr_years": lambda r, h: h[0] == "ltr" and h[2] == "years",
+    "ltr_serial": lambda r, h: h[0] == "ltr" and h[2] == "serial",
+    "mirror": lambda r, h: is_mirror(r),
+    "rtl_styled": lambda r, h: h[0] == "rtl" and styled_new(r),
+    "rtl_spans": lambda r, h: h[0] == "rtl" and spans(r),
+    "rtl_arabic_digits": lambda r, h: h[0] == "rtl" and ar_digits(r),
+    "scan": lambda r, h: r.get("scan") is True,
+}
+
+
+def size(r: dict) -> tuple[int, int]:
+    g = r.get("grid") or {}
+    rows = max(g.get("n_rows") or 0, (r.get("n_body_lines") or 0) + (r.get("n_header_lines") or 0))
+    return rows, g.get("n_cols") or 0
+
+
+def sideways(r: dict) -> bool:
+    return r.get("orient") not in ("0", None)
+
+
+def own_ok(r: dict, pc: dict) -> bool:
+    rows, cols = size(r)
+    return not r.get("error") and (r.get("chart_overlap") or 0) <= 0.5 and not sideways(r) \
+        and rows <= pc["max_rows"] and cols <= pc["max_cols"]
+
+
+def page_static_problem(rows: list[dict], pc: dict) -> str | None:
+    if len(rows) > pc["max_tables_per_page"]:
+        return "more than max_tables_per_page table boxes"
+    if any(r.get("error") for r in rows):
+        return "a table has an inventory error"
+    if any(sideways(r) for r in rows):
+        return "a table has sideways glyphs"
+    if rows[0].get("rotation"):
+        return "PDF /Rotate"
+    boxes = [r["box"] for r in rows]
+    if crop_order(boxes) != boxes:
+        return "boxes are not in crops.py order"
+    return None
+
+
+def manifest_tags() -> dict[str, dict]:
+    out = {}
+    for r in read_jsonl(r3_export.MANIFEST):
+        if r.get("file"):
+            out[Path(r["file"]).stem] = r
+    return out
+
+
+class Pool:
+    """Pages of the inventory with what is needed to write their rows, rendering GASTAT pages on demand."""
+
+    def __init__(self, render_cfg: dict):
+        self.render_cfg = render_cfg
+        self.mined = {s: load_pages(s) for s in SOURCES}
+        self.layout: dict[tuple, dict] = {}
+        for s in SOURCES:
+            for line in open(SOURCES[s] / "layout.jsonl"):
+                L = json.loads(line)
+                self.layout[(s, L["pdf"], L["page"])] = L
+        self._tags: dict[str, dict] | None = None
+        self.problems: dict[str, str | None] = {}
+
+    def tags(self) -> dict[str, dict]:
+        if self._tags is None:
+            self._tags = manifest_tags()
+        return self._tags
+
+    def page(self, r: dict) -> SimpleNamespace:
+        """What filters.render_problem and the row need: rec (source tags, scan), text_chars, image_path, pdf, page."""
+        src, pid = r["source"], r["pid"]
+        L = self.layout[(src, r["pdf"], r["page"])]
+        p = self.mined[src].get(pid)
+        if p:
+            return SimpleNamespace(id=pid, source=src, pdf=p.pdf, page=p.page, rec=p.rec, text_chars=p.text_chars,
+                                   image_path=p.image_path, rotation=L.get("rotation", 0), lw=L["w"], lh=L["h"])
+        tags = self.tags().get(Path(r["pdf"]).stem, {})
+        rec = {**{k: tags[k] for k in SRC_KEYS if tags.get(k) is not None}, "scan": L.get("text_chars", 0) == 0}
+        return SimpleNamespace(id=pid, source=src, pdf=str(DATA / r["pdf"]), page=r["page"], rec=rec,
+                               text_chars=L.get("text_chars", 0), image_path=PAGES / f"{pid}.png",
+                               rotation=L.get("rotation", 0), lw=L["w"], lh=L["h"])
+
+    def problem(self, r: dict) -> str | None:
+        """Renders the page when needed, then checks its size and filters.render_problem (once per page)."""
+        pid = r["pid"]
+        if pid in self.problems:
+            return self.problems[pid]
+        p = self.page(r)
+        out = None
+        if not p.image_path.exists():
+            out = render(p)
+        if out is None:
+            import cv2
+            im = cv2.imread(str(p.image_path), cv2.IMREAD_GRAYSCALE)
+            if im is None:
+                out = "page image does not open"
+            elif abs(im.shape[1] / im.shape[0] - p.lw / p.lh) > 0.01:
+                out = f"page image {im.shape[1]}x{im.shape[0]} does not match the layout {p.lw}x{p.lh}"
+            else:
+                out = filters.render_problem(p, self.render_cfg)
+        self.problems[pid] = out
+        return out
+
+
+def render(p) -> str | None:
+    import pypdfium2 as pdfium
+    PAGES.mkdir(parents=True, exist_ok=True)
+    pdf = pdfium.PdfDocument(str(p.pdf))
+    try:
+        tmp = p.image_path.with_suffix(".tmp.png")
+        pdf[p.page - 1].render(scale=DPI / 72).to_pil().convert("RGB").save(tmp)
+        tmp.replace(p.image_path)
+    except Exception as e:
+        return f"render failed: {str(e)[:120]}"
+    finally:
+        pdf.close()
+    return None
+
+
+def earlier_pages(batch: str, names: list[str]) -> set:
+    return {r["id"] for b in {"batch1", *names} - {batch} for r in read_jsonl(DATA / "tables" / b / "pages.jsonl")}
+
+
+def inventory() -> dict[str, list[dict]]:
+    """Inventory rows by page id (the inventory's page_id field is set only for pages rendered in the mining pool)."""
+    pages: dict[str, list[dict]] = defaultdict(list)
+    for s in SOURCES:
+        for r in read_jsonl(OUT / f"{s}.jsonl"):
+            r["pid"] = page_id(r["source"], r["pdf"], r["page"])
+            pages[r["pid"]].append(r)
+    for rows in pages.values():
+        rows.sort(key=lambda r: r["k"])
+    return pages
+
+
+def turns(cands: list, rng: random.Random) -> list:
+    """Shuffled, then the PDFs take turns."""
+    cands = sorted(cands, key=lambda c: c[0])
+    rng.shuffle(cands)
+    by_pdf: dict[str, list] = defaultdict(list)
+    for c in cands:
+        by_pdf[c[1]].append(c)
+    out = []
+    while any(by_pdf.values()):
+        for k in list(by_pdf):
+            if by_pdf[k]:
+                out.append(by_pdf[k].pop(0))
+    return out
+
+
+def row_for(pool: Pool, rows: list[dict], kind: str, filt: str, ks: list[int]) -> dict:
+    p = pool.page(rows[0])
+    dirs, why, inv = {}, {}, {}
+    for r in rows:
+        h = hint(r)
+        dirs[str(r["k"])], why[str(r["k"])] = h[0], h[1]
+        inv[str(r["k"])] = {**{k: v for k, v in r.items() if k not in DROP}, "styled": r.get("style") or []}
+    row = {"id": p.id, "source": p.source, "pdf": p.pdf, "page": p.page, "kind": kind,
+           "reason": f"{filt}: table {', '.join(str(k) for k in ks)}", "n_tables": len(rows), "rotation": p.rotation,
+           "scan": bool(p.rec.get("scan")) or p.text_chars == 0, "layout_wh": [p.lw, p.lh],
+           "tables_layout": [[round(v, 1) for v in r["box"]] for r in rows], "dropped_boxes": [],
+           "src": {k: p.rec.get(k) for k in SRC_KEYS if p.rec.get(k) is not None}, "image": str(p.image_path),
+           "table_dirs": dirs, "table_dir_why": why, "table_inventory": inv}
+    g, name = r3_export.group_of(row)
+    row.update(group=g, group_name=name, split=r3_export.split_of(g, r3_export.SPLITS, record=False))
+    return row
+
+
+def pick(batch: str, cfg: dict) -> list[dict]:
+    pc = {**DEFAULTS, **(cfg.get("r3_pick") or {})}
+    kinds = [list(k) for k in pc["kinds"]]
+    for k in kinds:
+        if k[3] not in FILTERS:
+            raise SystemExit(f"unknown filter {k[3]!r} (known: {', '.join(FILTERS)})")
+    inv = inventory()
+    excluded = earlier_pages(batch, pc["exclude_batches"])
+    skip = set(pc["skip_pages"])
+    pool = Pool(cfg["filters"]["render"])
+    left: Counter = Counter()
+    static = {}
+    for pid, rows in inv.items():
+        why = "page of an excluded batch" if pid in excluded else page_static_problem(rows, pc)
+        static[pid] = why
+        if why:
+            left[why] += 1
+    taken: dict[str, dict] = {}
+    per_pdf: Counter = Counter()
+    got: Counter = Counter()
+    queue: dict[str, list] = {}
+    for name, source, _, filt in kinds:
+        cands = []
+        for pid, rows in inv.items():
+            if rows[0]["source"] != source or static[pid]:
+                continue
+            ks = [r["k"] for r in rows if FILTERS[filt](r, hint(r)) and own_ok(r, pc)]
+            if ks:
+                cands.append((pid, rows[0]["pdf"], ks))
+        queue[name] = turns(cands, random.Random(f"{pc['seed']}:{name}"))
+    found = Counter({name: len(q) for name, q in queue.items()})
+
+    def fill(i: int, n: int) -> int:
+        name, _, _, filt = kinds[i]
+        start = got[name]
+        while got[name] - start < n and queue[name]:
+            pid, pdf, ks = queue[name].pop(0)
+            if pid in taken or per_pdf[pdf] >= pc["max_per_pdf"]:
+                continue
+            why = "skip_pages" if pid in skip else pool.problem(inv[pid][0])
+            if why:
+                left[why.split(":")[0]] += 1
+                continue
+            taken[pid] = row_for(pool, inv[pid], name, filt, ks)
+            per_pdf[pdf] += 1
+            got[name] += len(ks)
+        return got[name] - start
+
+    moved = []
+    for i, (name, _, n, _) in enumerate(kinds):
+        fill(i, n)
+    for i, (name, source, n, _) in enumerate(kinds):
+        short = n - got[name]
+        if short <= 0:
+            continue
+        to = pc["fallback"].get(name)
+        order = [j for j in sorted(range(len(kinds)), key=lambda j: abs(j - i)) if j != i and
+                 (kinds[j][0] == to if to else kinds[j][1] == source)]
+        for j in order:
+            n_got = fill(j, short)
+            if n_got:
+                moved.append((name, kinds[j][0], n_got))
+                short -= n_got
+            if short <= 0:
+                break
+    rows = sorted(taken.values(), key=lambda r: ([k[0] for k in kinds].index(r["kind"]), r["id"]))
+    report(batch, pc, kinds, rows, got, found, moved, left, inv)
+    return rows
+
+
+def report(batch, pc, kinds, rows, got, found, moved, left, inv) -> None:
+    by_kind = Counter(r["kind"] for r in rows)
+    tables = [(r, t) for r in rows for t in inv[r["id"]]]
+    n_kind_tables = Counter(r["kind"] for r, _ in tables)
+    lines = [f"# {batch}: R3 page pick (seed {pc['seed']}, from the R3 inventory)", "",
+             "| Kind | Source | Filter | Tables wanted | Kind tables got | Pages | All tables on the pages | "
+             "Candidate pages |", "|---|---|---|---|---|---|---|---|"]
+    for name, source, n, filt in kinds:
+        lines.append(f"| {name} | {source} | {filt} | {n} | {got[name]} | {by_kind[name]} | {n_kind_tables[name]} | "
+                     f"{found[name]} |")
+    groups = {r["group"]: r["split"] for r in rows}
+    ev = sum(1 for s in groups.values() if s == "eval")
+    lines += ["", f"Pages {len(rows)}, tables {len(tables)}, PDFs {len({r['pdf'] for r in rows})}, groups "
+              f"{len(groups)} ({ev} eval, {len(groups) - ev} train; split read from the registry or drawn, not "
+              f"recorded). Eval pages {sum(r['split'] == 'eval' for r in rows)}, eval tables "
+              f"{sum(len(inv[r['id']]) for r in rows if r['split'] == 'eval')}.",
+              f"Pages rendered for this pick (not in the mining pool): "
+              f"{sum(1 for r in rows if str(PAGES) in r['image'])}. Excluded batches: "
+              f"{', '.join(sorted({'batch1', *pc['exclude_batches']}))}; skip_pages: {len(pc['skip_pages'])}."]
+    if moved:
+        lines += [""] + [f"Kind {a} could not be filled: {n} of its places went to {b}." for a, b, n in moved]
+    short = [(k[0], k[2] - got[k[0]]) for k in kinds if got[k[0]] < k[2]]
+    for name, n in short:
+        if not any(a == name for a, _, _ in moved):
+            lines.append(f"Kind {name} is {n} tables short and no other kind could take its places.")
+    count = Counter()
+    for _, t in tables:
+        h = hint(t)[0]
+        count[f"hint {h}"] += 1
+        for label, ok in (("mirror (label columns both sides, bilingual)", is_mirror(t)),
+                          ("label columns both sides (any)", t.get("stub_both")), ("bilingual", t.get("bilingual")),
+                          ("styled, kinds R3 lacks (column_fill or cell_highlight)", styled_new(t)),
+                          ("spans or multi_header", spans(t)), ("Arabic-Indic digits (5+)", ar_digits(t)),
+                          ("scan (no text layer)", t.get("scan")), ("row_header", t.get("row_header")),
+                          ("totals_row", t.get("totals_row")), ("٬ or ٫", t.get("has_ar_thousands") or
+                                                                t.get("has_ar_decimal")),
+                          ("% sign", t.get("has_percent")), ("chart or image over 50% (not the kind's table)",
+                                                             (t.get("chart_overlap") or 0) > 0.5),
+                          ("long (30+ rows)", t.get("long"))):
+            if ok:
+                count[label] += 1
+    lines += ["", "Every table on the picked pages, by what the inventory says (a table counts in every line it "
+              "fits):", "", "| | tables |", "|---|---|"]
+    lines += [f"| {k} | {v} |" for k, v in sorted(count.items(), key=lambda kv: (not kv[0].startswith("hint"), kv[0]))]
+    lines += ["", "Sources: " + ", ".join(f"{s} {n} pages" for s, n in Counter(r["source"] for r in rows).items()),
+              "", "Pages left out while picking (counted once per check that refused them):", "",
+              "| Why | Pages |", "|---|---|"] + [f"| {k} | {v} |" for k, v in left.most_common()]
+    (batch_dir(batch) / "pick_report.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+
+
+def sheets(batch: str, cfg: dict) -> list[Path]:
+    """Contact sheets of every table on the picked pages, cut with crops.py's margin, 20 per sheet, labelled with
+    the table id, kind (* = the kind's own table), direction hint and split."""
+    import cv2
+    from .r3_inventory import contact_sheet
+    cc = cfg["crops"]
+    bd = batch_dir(batch)
+    items = []
+    for pg in read_jsonl(bd / "pages.jsonl"):
+        img = cv2.imread(pg["image"])
+        H, W = img.shape[:2]
+        sx, sy = W / pg["layout_wh"][0], H / pg["layout_wh"][1]
+        own = {int(k) for k in pg["reason"].split(": table ")[1].split(", ")}
+        for k, b in enumerate(pg["tables_layout"]):
+            x0, y0, x1, y1 = b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy
+            mx = max(cc["margin_min_px"], cc["margin_share"] * (x1 - x0))
+            my = max(cc["margin_min_px"], cc["margin_share"] * (y1 - y0))
+            crop = img[int(max(0, y0 - my)):int(min(H, y1 + my)), int(max(0, x0 - mx)):int(min(W, x1 + mx))]
+            label = f"{pg['kind']}{'*' if k in own else ''} {pg['table_dirs'][str(k)]} {pg['split']}"
+            items.append((f"{len(items) + 1}. {pg['id']}_t{k}", label, crop))
+    out = []
+    for f in bd.glob("pick_sheet_*.png"):
+        f.unlink()
+    for i in range(0, len(items), 20):
+        p = bd / f"pick_sheet_{i // 20 + 1}.png"
+        contact_sheet(items[i:i + 20], p)
+        out.append(p)
+    print(f"{len(items)} tables on {len(out)} sheets: {', '.join(str(p) for p in out)}")
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("batch")
+    ap.add_argument("--sheets", action="store_true", help="only make the contact sheets of the picked tables")
+    add_cfg_args(ap)
+    a = ap.parse_args()
+    cfg = load_cfg(a.batch, a.sets)
+    if a.sheets:
+        sheets(a.batch, cfg)
+        return
+    rows = pick(a.batch, cfg)
+    write_jsonl(batch_dir(a.batch) / "pages.jsonl", rows)
+
+
+if __name__ == "__main__":
+    main()

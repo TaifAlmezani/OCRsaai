@@ -1,0 +1,341 @@
+"""R3 machine steps on small batches built in a temp folder (no real batch, no network): Gemini answers of prompt r3
+read with the R3 parser (whole and in bands), per-table direction hints in the structure vote, decide dropping
+lines of cells whose text is not Gemini's and accepting nothing when every accept rule is off, crops with a page
+image path and the inventory result, the R3 page pick, and the mirror flag in the review page and the export."""
+import asyncio
+import json
+import sys
+
+import cv2
+import numpy as np
+import pytest
+import yaml
+
+from ocrsaai.tables import common, crops, decide, gemini, r3_export, r3_pick, r3_review, structure
+from ocrsaai.tables.db import DB
+
+R3_ANSWER = ('<table dir="ltr"><caption>جدول ١: السكان</caption><thead><tr><th>السنة</th><th>العدد<br>(ألف)</th></tr>'
+             '</thead><tbody><tr><th>2021</th><td>1,250<br>تقديري</td></tr><tr><th>2022</th><td>980</td></tr></tbody></table>')
+
+
+def cell(r, c, text="", th=False, **kw):
+    return {"r": r, "c": c, "rs": 1, "cs": 1, "th": th, "text": text, **kw}
+
+
+@pytest.fixture
+def data(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "DATA", tmp_path)
+    monkeypatch.setattr(common, "HOST_DATA", tmp_path)
+    return tmp_path
+
+
+def png(path, h=120, w=200):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = np.full((h, w, 3), 255, np.uint8)
+    img[20:22, 10:190] = 0
+    cv2.imwrite(str(path), img)
+    return path
+
+
+class FakeCaller:
+    def __init__(self, answers):
+        self.answers, self.prompts = list(answers), []
+        self.cfg = {"model": "m", "effort": "low"}
+
+    async def ask(self, text, image_url, max_tokens=16000):
+        self.prompts.append(text)
+        return {"text": self.answers.pop(0), "finish": "stop", "usd": 0.0, "usage": {}}
+
+
+def test_gemini_r3_answer_keeps_lines_th_caption(data):
+    g = gemini.parse(gemini.grid.extract_table(R3_ANSWER), "r3")
+    assert g["dir"] == "ltr" and g["caption"] == "جدول ١: السكان" and not g["problems"]
+    cells = {(c["r"], c["c"]): c for c in g["cells"]}
+    assert cells[(0, 1)]["lines"] == ["العدد", "(ألف)"] and cells[(1, 0)]["th"] and not cells[(1, 1)]["th"]
+    assert cells[(1, 1)]["lines"] == ["1,250", "تقديري"] and cells[(1, 1)]["text"] == "1,250 تقديري"
+    old = gemini.parse(gemini.grid.extract_table(R3_ANSWER), "t2")
+    assert "caption" not in old and not any("lines" in c for c in old["cells"])
+    db = DB(data / "t.db")
+    t = {"id": "x_t0", "crop": str(png(data / "crop.png"))}
+    caller = FakeCaller([R3_ANSWER])
+    asyncio.run(gemini.read_whole(caller, db, t, "r3"))
+    r = db.get("x_t0", "gemini")
+    assert r["ok"] and r["data"]["prompt"] == "r3" and r["data"]["grid"]["caption"] == "جدول ١: السكان"
+    assert 'dir="ltr"' in caller.prompts[0] and "<caption>" in caller.prompts[0] and "<not_table/>" in caller.prompts[0]
+
+
+def test_gemini_r3_bands_join_body_rows_and_keep_lines(data):
+    db = DB(data / "t.db")
+    t = {"id": "x_t0", "crop": str(png(data / "crop.png", h=200)), "box": "[0, 0, 200, 200]", "scale": 1.0,
+         "rotation": 0}
+    band2 = ('<table dir="ltr"><thead><tr><th>السنة</th><th>العدد</th></tr></thead><tbody>'
+             '<tr><th>2023</th><td>1<br>2</td></tr><tr><th>2024</th><td>3</td></tr></tbody></table>')
+    caller = FakeCaller([R3_ANSWER, band2])
+    asyncio.run(gemini.read_banded(caller, db, t, "r3", 20))
+    g = db.get("x_t0", "gemini")["data"]["grid"]
+    assert g["n_rows"] == 5 and g["caption"] == "جدول ١: السكان" and not g["problems"]
+    cells = {(c["r"], c["c"]): c for c in g["cells"]}
+    assert cells[(3, 0)]["text"] == "2023" and cells[(3, 0)]["th"] and cells[(3, 1)]["lines"] == ["1", "2"]
+    assert cells[(0, 1)]["lines"] == ["العدد", "(ألف)"]
+    assert "Write no caption" in caller.prompts[1] and "all as <td>" not in caller.prompts[1]
+
+
+def pdf_grid(rtl):
+    """Two rows, three columns, built the way pdfgrid stores it (logical order for its direction)."""
+    cells = []
+    for r in range(2):
+        for x in range(3):
+            c = 2 - x if rtl else x
+            cells.append({"r": r, "c": c, "rs": 1, "cs": 1, "th": False, "text": "", "box": [x * 10, r * 10, x * 10 + 10, r * 10 + 10],
+                          "digits": [str(10 * r + x)] if r else []})
+    return {"dir": "rtl" if rtl else None, "cells": cells, "n_rows": 2, "n_cols": 3, "problems": []}
+
+
+def gem_grid(dir_):
+    """Gemini's grid of the same table; the leftmost column is the year column."""
+    order = [0, 1, 2] if dir_ == "ltr" else [2, 1, 0]
+    cells = [cell(0, order[x], f"h{x}", True) for x in range(3)]
+    cells += [cell(1, order[x], str(10 + x), lines=None) for x in range(3)]
+    cells[3]["th"] = True
+    cells[1]["lines"], cells[1]["text"] = ["h", "1"], "h 1"
+    return {"dir": dir_, "cells": cells, "n_rows": 2, "n_cols": 3, "problems": [], "caption": "عنوان"}
+
+
+@pytest.mark.parametrize("own,gdir,want,flag", [
+    ("ltr", "ltr", "ltr", None),
+    ("rtl", "ltr", "rtl", "direction: Gemini says ltr, page check says rtl"),
+    ("unsure", "ltr", "ltr", "direction: no layout signal, Gemini proposes ltr; confirm on the image"),
+    ("unsure", "rtl", "rtl", "direction: no layout signal, Gemini proposes rtl; confirm on the image"),
+])
+def test_structure_per_table_hint(own, gdir, want, flag):
+    rec = {"table_dirs": {"0": own}}
+    src = {"pdfgrid": pdf_grid(rtl=own != "ltr"), "gemini": gem_grid(gdir), "tsr": gem_grid("ltr")}
+    d = structure.decide({"k": 0}, rec, src, qwen_tried=True)
+    assert d["status"] == "structured" and d["dir"] == want and d["grid"]["dir"] == want
+    assert d["support"][:2] == ["pdfgrid", "gemini"], d
+    assert (flag in d["flags"]) if flag else not [f for f in d["flags"] if f.startswith("direction")]
+    g = d["grid"]
+    first = {c["r"]: c for c in g["cells"] if c["c"] == 0}
+    assert first[0]["text"] == ("h0" if want == "ltr" else "h2")
+    assert first[1].get("box")[0] == (0 if want == "ltr" else 20)
+    h1 = next(c for c in g["cells"] if c["text"] == "h 1")
+    assert h1["lines"] == ["h", "1"] and g["caption"] == "عنوان"
+
+
+def test_structure_without_table_hints_keeps_old_behaviour():
+    src = {"pdfgrid": pdf_grid(rtl=True), "gemini": {**gem_grid("rtl"), "caption": None}}
+    for c in src["gemini"]["cells"]:
+        c.pop("lines", None)
+    d = structure.decide({"k": 0}, {"direction_hint": None}, src, qwen_tried=True)
+    assert d["dir"] == "rtl" and d["grid"]["dir"] == "rtl" and "caption" not in d["grid"]
+    src = {"pdfgrid": pdf_grid(rtl=False), "gemini": gem_grid("ltr")}
+    d = structure.decide({"k": 0}, {"direction_hint": "ltr"}, src, qwen_tried=True)
+    assert d["dir"] == "ltr" and d["grid"]["dir"] is None
+
+
+def test_structure_main_stores_pdfgrid_in_chosen_direction(data, monkeypatch):
+    db = DB(common.batch_dir("bx") / "tables.db")
+    db.add_page({"id": "P", "source": "gastat", "pdf": "x.pdf", "page": 1, "table_dirs": {"0": "unsure"}}, "new",
+                image="p.png", size=[30, 20])
+    db.add_table("P_t0", "P", 0, [0, 0, 30, 20], "c.png", 1.0)
+    db.put("P_t0", "pdfgrid", True, pdf_grid(rtl=True))
+    db.put("P_t0", "gemini", True, {"grid": gem_grid("ltr"), "prompt": "r3"})
+    db.put("P_t0", "qwen", False, None, error="x")
+    monkeypatch.setattr(sys, "argv", ["structure", "bx"])
+    structure.main()
+    s = db.get("P_t0", "structure")["data"]
+    p = db.get("P_t0", "pdfgrid")["data"]
+    assert s["dir"] == "ltr" and p["dir"] == "ltr"
+    assert {(c["r"], c["c"]): c["digits"] for c in p["cells"]}[(1, 0)] == ["10"]
+    structure.main()
+    assert db.get("P_t0", "pdfgrid")["data"]["cells"] == p["cells"]
+
+
+def decided(data, readings_a, readings_b, accept):
+    db = DB(common.batch_dir("bd") / "tables.db")
+    g = {"dir": "rtl", "caption": "عنوان", "box_agrees": True, "n_rows": 1, "n_cols": 2, "problems": [],
+         "cells": [cell(0, 0, "a b", gemini="a b", lines=["a", "b"], box=[0, 0, 5, 5]),
+                   cell(0, 1, "c d", gemini="c d", lines=["c", "d"], box=[5, 0, 10, 5])]}
+    db.put("T_t0", "structure", True, {"grid": g, "support": ["pdfgrid", "gemini"], "dir": "rtl", "flags": []})
+    db.put("T_t0", "cellsA", True, readings_a)
+    db.put("T_t0", "cellsB", True, readings_b)
+    vcfg = yaml.safe_load(open(common.REPO / "config.yaml"))["vote"]
+    dcfg = {"local_only_confirm": True, "disagreement": "review", "accept": accept}
+    return decide.decide_table(db, {"id": "T_t0"}, vcfg, dcfg)
+
+
+def test_decide_drops_lines_of_cells_not_gemini_and_accepts_nothing(data):
+    off = {"all_agree": False, "gemini_only_clean": False, "rule_settled": False}
+    d = decided(data, {"0,0": "x", "0,1": "c d"}, {"0,0": "x", "0,1": "c d"}, off)
+    cells = {c["c"]: c for c in d["grid"]["cells"]}
+    assert cells[0]["text"] == "x" and "lines" not in cells[0]
+    assert cells[1]["text"] == "c d" and cells[1]["lines"] == ["c", "d"] and d["grid"]["caption"] == "عنوان"
+    d = decided(data, {"0,0": "a b", "0,1": "c d"}, {"0,0": "a b", "0,1": "c d"}, off)
+    assert not d["flags"] and d["accept"] is None
+    on = {"all_agree": True, "gemini_only_clean": True, "rule_settled": True}
+    assert decided(data, {"0,0": "a b", "0,1": "c d"}, {"0,0": "a b", "0,1": "c d"}, on)["accept"] == \
+        "all sources agree"
+
+
+def test_crops_uses_page_image_and_stores_inventory(data, monkeypatch):
+    img = png(data / "elsewhere" / "page.png", h=400, w=300)
+    inv = {"styled": ["column_fill"], "stub_both": True, "bilingual": True}
+    row = {"id": "gastat__x_p0001", "source": "gastat", "pdf": str(data / "x.pdf"), "page": 1, "scan": True,
+           "layout_wh": [150, 200], "tables_layout": [[10, 10, 140, 90], [10, 110, 140, 190]], "image": str(img),
+           "table_inventory": {"1": inv}}
+    common.write_jsonl(common.batch_dir("bc") / "pages.jsonl", [row])
+    monkeypatch.setattr(sys, "argv", ["crops", "bc"])
+    crops.main()
+    db = DB(common.batch_dir("bc") / "tables.db")
+    assert db.page("gastat__x_p0001")["image"] == str(img)
+    assert [t["id"] for t in db.tables()] == ["gastat__x_p0001_t0", "gastat__x_p0001_t1"]
+    assert cv2.imread(db.table("gastat__x_p0001_t1")["crop"]).shape[:2] == (184, 284)
+    assert db.get("gastat__x_p0001_t1", "inventory")["data"] == inv and db.get("gastat__x_p0001_t0", "inventory") is None
+
+
+def inv_row(source, pdf, page, k, box, **kw):
+    base = {"tid": f"{source}__{pdf}_p{page:04d}_t{k}", "source": source, "pdf": f"{source}/raw/{pdf}.pdf", "page": page,
+            "page_id": None, "rotation": 0, "layout_wh": [100, 140], "k": k, "box": box, "chart_overlap": 0.0,
+            "scan": False, "orient": "0", "grid": {"n_rows": 5, "n_cols": 4}, "n_body_lines": 4, "n_header_lines": 1,
+            "dir_guess": "unsure", "dir_evidence": [], "style": ["header_fill"]}
+    return {**base, **kw}
+
+
+@pytest.fixture
+def pool(data, monkeypatch):
+    import pypdfium2 as pdfium
+    mining = {s: data / "mining" / s for s in ("gastat", "ummalqura")}
+    layouts = {s: [] for s in mining}
+    pages = {s: [] for s in mining}
+    for s, name, page, n_boxes, rendered in [("gastat", "a", 1, 1, True), ("gastat", "b", 1, 2, False),
+                                             ("gastat", "c", 1, 1, True), ("gastat", "d", 1, 1, True),
+                                             ("gastat", "e", 1, 1, True), ("ummalqura", "u", 1, 4, True),
+                                             ("ummalqura", "v", 1, 1, True)]:
+        pdf = data / s / "raw" / f"{name}.pdf"
+        pdf.parent.mkdir(parents=True, exist_ok=True)
+        doc = pdfium.PdfDocument.new()
+        doc.new_page(100 * 72 / 200 * 4, 140 * 72 / 200 * 4)
+        doc.save(str(pdf))
+        layouts[s].append({"pdf": f"{s}/raw/{name}.pdf", "page": page, "w": 100, "h": 140, "rotation": 0,
+                           "text_chars": 0, "boxes": []})
+        if rendered:
+            pid = f"{s}__{name}_p{page:04d}"
+            png(mining[s] / "images" / f"{pid}.png", h=560, w=400)
+            pages[s].append({"id": pid, "source": s, "pdf": str(pdf), "page": page, "scan": True, "page_url": f"u/{name}"})
+    for s in mining:
+        common.write_jsonl(mining[s] / "layout.jsonl", layouts[s])
+        common.write_jsonl(mining[s] / "pages.jsonl", pages[s])
+    years = ["year column on the left -> ltr", "script: arabic 60%, latin 40%"]
+    inv = {"gastat": [
+        inv_row("gastat", "a", 1, 0, [10, 10, 90, 60], dir_guess="ltr", dir_evidence=years),
+        inv_row("gastat", "b", 1, 0, [10, 10, 90, 60], dir_guess="rtl", dir_evidence=["label column on the right -> rtl"],
+                style=["column_fill"]),
+        inv_row("gastat", "b", 1, 1, [10, 70, 90, 130], chart_overlap=0.9),
+        inv_row("gastat", "c", 1, 0, [10, 10, 90, 60], dir_guess="ltr", dir_evidence=["label column on the left -> ltr"]),
+        inv_row("gastat", "d", 1, 0, [10, 10, 90, 60], dir_guess="ltr", dir_evidence=years),
+        inv_row("gastat", "e", 1, 0, [10, 10, 90, 60], dir_guess="ltr", dir_evidence=years, orient="90")],
+        "ummalqura": [inv_row("ummalqura", "u", 1, k, [10, 10 + 30 * k, 90, 30 + 30 * k], scan=True) for k in range(4)] +
+        [inv_row("ummalqura", "v", 1, 0, [10, 10, 90, 60], scan=True, orient=None, grid=None)]}
+    out = data / "tables" / "r3" / "inventory"
+    for s, rows in inv.items():
+        out.mkdir(parents=True, exist_ok=True)
+        common.write_jsonl(out / f"{s}.jsonl", rows)
+    common.write_jsonl(common.batch_dir("batch1") / "pages.jsonl", [{"id": "gastat__d_p0001"}])
+    monkeypatch.setattr(common, "SOURCES", mining)
+    monkeypatch.setattr(r3_pick, "SOURCES", mining)
+    monkeypatch.setattr(r3_pick, "OUT", out)
+    monkeypatch.setattr(r3_pick, "DATA", data)
+    monkeypatch.setattr(r3_pick, "PAGES", data / "tables" / "r3" / "pages")
+    monkeypatch.setattr(r3_export, "MANIFEST", data / "gastat" / "manifest.jsonl")
+    monkeypatch.setattr(r3_export, "SPLITS", data / "tables" / "r3" / "splits.json")
+    (data / "gastat" / "manifest.jsonl").write_text(json.dumps({"file": "raw/b.pdf", "series": "S", "page_url": "u/b",
+                                                                "title": "T"}) + "\n")
+    common.load_pages.cache_clear()
+    yield data
+    common.load_pages.cache_clear()
+
+
+def pick_cfg(**kw):
+    cfg = common.load_cfg("rp", save=False)
+    cfg["r3_pick"] = {"seed": 1, "kinds": [["ltr_years", "gastat", 2, "ltr_years"], ["rtl_styled_g", "gastat", 1, "rtl_styled"],
+                                           ["scan", "ummalqura", 1, "scan"]], **kw}
+    return cfg
+
+
+def test_r3_pick_small_inventory(pool):
+    rows = {r["id"]: r for r in r3_pick.pick("rp", pick_cfg())}
+    assert set(rows) == {"gastat__a_p0001", "gastat__b_p0001", "ummalqura__v_p0001"}
+    a, b = rows["gastat__a_p0001"], rows["gastat__b_p0001"]
+    assert a["kind"] == "ltr_years" and a["table_dirs"] == {"0": "ltr"} and a["src"] == {"page_url": "u/a"}
+    assert a["image"].endswith("mining/gastat/images/gastat__a_p0001.png") and a["dropped_boxes"] == []
+    assert b["kind"] == "rtl_styled_g" and b["n_tables"] == 2 and b["table_dirs"] == {"0": "rtl", "1": "unsure"}
+    assert b["tables_layout"] == [[10, 10, 90, 60], [10, 70, 90, 130]] and b["reason"] == "rtl_styled: table 0"
+    assert b["image"] == str(pool / "tables" / "r3" / "pages" / "gastat__b_p0001.png")
+    h, w = cv2.imread(b["image"]).shape[:2]
+    assert abs(h - 560) <= 1 and abs(w - 400) <= 1
+    assert b["src"] == {"page_url": "u/b", "title": "T"} and b["group_name"] == "S" and b["split"] in ("train", "eval")
+    assert b["table_inventory"]["0"]["styled"] == ["column_fill"] and "tid" not in b["table_inventory"]["0"]
+    assert b["table_dir_why"]["0"] == ["inventory guess rtl: label column on the right -> rtl"]
+    assert not (pool / "tables" / "r3" / "splits.json").exists()
+    rep = (common.batch_dir("rp") / "pick_report.md").read_text()
+    assert "Kind ltr_years is 1 tables short and no other kind could take its places." in rep
+    rows = {r["id"] for r in r3_pick.pick("rp", pick_cfg(skip_pages=["gastat__b_p0001"]))}
+    assert rows == {"gastat__a_p0001", "ummalqura__v_p0001"}
+
+
+def test_r3_pick_hint_rules():
+    assert r3_pick.hint({"dir_guess": "ltr", "dir_evidence": ["label column on the left -> ltr"]})[0] == "unsure"
+    assert r3_pick.hint({"dir_guess": "ltr", "dir_evidence": ["serial column (header م/No.) on the left -> ltr"]})[2] == \
+        "serial"
+    assert r3_pick.hint({"dir_guess": "unsure", "dir_evidence": []}) == ("unsure", ["inventory: no signal"], None)
+
+
+def review_batch(data, monkeypatch, inv):
+    monkeypatch.setattr(r3_export, "DATA", data)
+    monkeypatch.setattr(r3_export, "SPLITS", data / "tables" / "r3" / "splits.json")
+    monkeypatch.setattr(r3_export, "MANIFEST", data / "none.jsonl")
+    reg = data / "tables" / "r3" / "splits.json"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text(json.dumps({"seed": 20261206, "groups": {"ummalqura:T": {"split": "train"}}}))
+    db = DB(common.batch_dir("bm") / "tables.db")
+    img = png(data / "page.png")
+    db.add_page({"id": "T", "source": "ummalqura", "pdf": "/x/T.pdf", "page": 1, "table_dirs": {"0": "unsure"},
+                 "table_dir_why": {"0": ["label columns on both sides (mirror layout)"]}}, "new", image=str(img),
+                size=[200, 120])
+    db.add_table("T_t0", "T", 0, [0, 0, 100, 60], str(img), 1.0)
+    g = {"dir": "rtl", "cells": [cell(0, 0, "الاسم", True), cell(0, 1, "Name", True), cell(1, 0, "١"), cell(1, 1, "1")]}
+    db.put("T_t0", "decided", True, {"grid": g, "flags": [], "dir": "rtl"})
+    if inv:
+        db.put("T_t0", "inventory", True, inv)
+    db.set_table("T_t0", status="needs_review")
+    return db, g
+
+
+def test_review_mirror_flag_and_export(data, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    db, g = review_batch(data, monkeypatch, {"stub_both": True, "bilingual": True, "styled": ["column_fill"]})
+    c = TestClient(r3_review.make_app("bm", no_login=True, reviewer="A"))
+    t = c.get("/api/page/T").json()["tables"][0]
+    assert t["grid"]["mirror"] is True and t["grid"]["styled"] == ["coloured_column"]
+    assert t["dir_hint"] == "unsure" and t["dir_why"] == ["label columns on both sides (mirror layout)"]
+    r = c.post("/api/table/T_t0", json={"action": "accept", "grid": {**t["grid"], "mirror": "yes"}, "dir_confirmed": True})
+    assert r.status_code == 200, r.text
+    assert json.loads(db.table("T_t0")["final"])["mirror"] is True
+    (data / "people.yaml").write_text("A: L01\n")
+    out = tmp_path / "export"
+    monkeypatch.setattr(sys, "argv", ["r3_export", "--batches", "bm", "--out", str(out), "--people", str(data / "people.yaml")])
+    r3_export.main()
+    row = json.loads((out / "r3_tables.jsonl").read_text().splitlines()[0])
+    assert row["mirror_layout"] is True and row["labeller"] == "L01"
+    assert c.get("/api/page/T").json()["tables"][0]["grid"]["mirror"] is True
+
+
+def test_review_mirror_default_false_and_check_edit(data, monkeypatch):
+    from fastapi.testclient import TestClient
+    db, g = review_batch(data, monkeypatch, None)
+    c = TestClient(r3_review.make_app("bm", no_login=True, reviewer="A"))
+    t = c.get("/api/page/T").json()["tables"][0]
+    assert t["grid"]["mirror"] is False and t["grid"]["styled"] == []
+    old = {**g, "mirror": False}
+    assert r3_review.check_edits(old, {**g, "mirror": True}) == \
+        [{"r": None, "c": None, "field": "mirror", "old": False, "new": True}]

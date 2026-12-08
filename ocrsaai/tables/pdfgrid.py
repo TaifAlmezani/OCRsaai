@@ -5,6 +5,9 @@ pages. Cell boxes are exact; cell text is kept only for digits (the Arabic text 
 
 Result in tables.db under source "pdfgrid": grid (cells in logical order for the table's direction, each with
 its box in page-image pixels and the printed digits under it), strategy used ("lines" or "text").
+The direction is the table's own hint when the page row has table_dirs (R3 pages: {"<k>": "rtl" | "ltr" |
+"unsure"}, unsure is built right to left), else the page's direction_hint. grid.dir records it ("rtl" or None),
+so structure.py can mirror the grid when it chooses the other direction.
 """
 from __future__ import annotations
 
@@ -43,6 +46,14 @@ def grid_from_cells(cells_bb: list[tuple], rtl: bool, tol: float = 3.0) -> dict:
         c = (n_cols - c1) if rtl else c0
         cells.append({"r": r0, "c": c, "rs": r1 - r0, "cs": c1 - c0, "th": False, "text": "", "box": list(b)})
     return {"dir": "rtl" if rtl else None, "cells": cells, "n_rows": n_rows, "n_cols": n_cols, "problems": []}
+
+
+def table_hint(rec: dict, k: int) -> str | None:
+    """The direction hint of table k: its own entry in table_dirs when the page row has one, else direction_hint."""
+    dirs = rec.get("table_dirs")
+    if dirs and str(k) in dirs:
+        return dirs[str(k)]
+    return rec.get("direction_hint")
 
 
 def read_table(pdf_path: str, page_no: int, box_img, img_size, rtl: bool) -> dict | None:
@@ -103,7 +114,7 @@ def main() -> None:
         if rec.get("scan"):
             db.put(t["id"], "pdfgrid", False, None, error="scan")
             continue
-        rtl = rec.get("direction_hint") != "ltr"
+        rtl = table_hint(rec, t["k"]) != "ltr"
         try:
             g = read_table(str(local(rec["pdf"])), rec["page"], json.loads(t["box"]), json.loads(p["size"]), rtl)
         except Exception as e:

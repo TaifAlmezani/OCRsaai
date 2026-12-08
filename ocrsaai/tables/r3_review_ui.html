@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>R3 table review</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root { --bg:#f5f6f8; --panel:#fff; --ink:#1b2330; --ink2:#5a6474; --rule:#d8dde5; --accent:#2b59c3;
+  --flag:#fff3bf; --bad:#ffd9d3; --badink:#a3271a; --ok:#e3f4ea; --sel:#2b59c3; --second:#efe6ff; }
+* { box-sizing: border-box; }
+body { margin:0; font: 14px/1.5 "Segoe UI", Tahoma, system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+header { display:flex; gap:16px; align-items:center; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--rule); position:sticky; top:0; z-index:5; flex-wrap:wrap; }
+header b { font-size:15px; }
+.prog { flex:1; min-width:160px; height:8px; background:var(--bg); border-radius:4px; overflow:hidden; }
+.prog > div { height:100%; background:var(--accent); }
+main { display:grid; grid-template-columns: minmax(280px, 38%) 1fr; gap:16px; padding:16px; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+.card { background:var(--panel); border:1px solid var(--rule); border-radius:10px; padding:12px; min-width:0; }
+.left { display:grid; gap:12px; align-content:start; position:sticky; top:64px; max-height:calc(100vh - 80px); overflow:auto; }
+.imgwrap { position:relative; }
+.imgwrap img { width:100%; display:block; border-radius:6px; border:1px solid var(--rule); }
+.box { position:absolute; border:2px solid #8a94a6; border-radius:3px; cursor:pointer; }
+.box.cur { border-color:var(--accent); background:rgba(43,89,195,.08); }
+.cellbox { position:absolute; border:2px solid #e8590c; background:rgba(232,89,12,.12); pointer-events:none; }
+.meta { color:var(--ink2); font-size:13px; }
+.toolbar { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; align-items:center; }
+button { font:inherit; padding:6px 12px; border-radius:8px; border:1px solid var(--rule); background:var(--panel); cursor:pointer; }
+button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+button:disabled { opacity:.45; cursor:not-allowed; }
+button:focus-visible, [contenteditable]:focus { outline:2px solid var(--accent); outline-offset:1px; }
+kbd { font: 12px ui-monospace, monospace; background:var(--bg); border:1px solid var(--rule); border-radius:4px; padding:0 4px; }
+button.primary kbd { background:rgba(255,255,255,.2); color:#fff; border-color:rgba(255,255,255,.5); }
+.tscroll { overflow:auto; max-height:62vh; border:1px solid var(--rule); border-radius:8px; }
+table.g { border-collapse:collapse; font-size:14px; font-variant-numeric: tabular-nums; }
+table.g td, table.g th { border:1px solid var(--rule); padding:4px 8px; min-width:40px; vertical-align:middle; unicode-bidi: plaintext; white-space: pre-wrap; }
+table.g th { background:#eef1f6; font-weight:600; }
+table.g tr.colnum td { border:none; padding:0 4px; font-size:11px; color:var(--ink2); text-align:center; background:var(--bg); }
+table.g .f-cell { background:var(--flag); }
+table.g .f-digits, table.g .f-total { background:var(--bad); color:var(--badink); }
+table.g .risky { box-shadow: inset 0 0 0 1px #c99a00; }
+table.g .sel { outline:2px solid var(--sel); outline-offset:-2px; }
+table.g .range { background:rgba(43,89,195,.15); }
+table.g .f-judge { background:#e7dcff; }
+table.g .f-rule { box-shadow: inset 0 -3px 0 #c99a00; }
+.panel { display:grid; gap:8px; }
+.chips { display:flex; flex-wrap:wrap; gap:6px; }
+.chip { padding:4px 10px; border-radius:14px; border:1px solid var(--rule); cursor:pointer; background:var(--bg); unicode-bidi: plaintext; }
+.chip small { color:var(--ink2); margin-inline-start:6px; direction:ltr; }
+.flags { display:flex; flex-wrap:wrap; gap:6px; }
+.pill { font-size:12px; padding:2px 8px; border-radius:10px; background:var(--bg); border:1px solid var(--rule); }
+.pill.bad { background:var(--bad); color:var(--badink); border-color:transparent; }
+.pill.warn { background:var(--flag); border-color:transparent; }
+.pill.ok { background:var(--ok); border-color:transparent; }
+.pill.eval { background:var(--second); border-color:transparent; font-weight:600; }
+canvas#zoom { max-width:100%; border:1px solid var(--rule); border-radius:6px; background:#fff; }
+textarea { width:100%; font:inherit; min-height:48px; border:1px solid var(--rule); border-radius:8px; padding:6px; }
+input[type=text] { width:100%; font:inherit; border:1px solid var(--rule); border-radius:8px; padding:5px 8px; unicode-bidi: plaintext; }
+.status { font-size:13px; color:var(--ink2); }
+.tabs { display:flex; gap:6px; flex-wrap:wrap; }
+.tabs button.cur { border-color:var(--accent); color:var(--accent); font-weight:600; }
+.job { border-radius:8px; padding:8px 12px; margin:8px 0; background:var(--bg); border:1px solid var(--rule); }
+.job.first { background:#e8efff; border-color:#b9c9f2; }
+.job.second { background:var(--second); border-color:#cdb8f5; }
+.dirbox { border:1px solid var(--rule); border-radius:8px; padding:8px 12px; display:grid; gap:6px; }
+.dirbox.need { border-color:#c99a00; background:#fffbea; }
+.dirbox.ok { border-color:#8cc5a2; background:var(--ok); }
+.dirbox button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+.dirbox button.on kbd { background:rgba(255,255,255,.2); color:#fff; }
+.fields { display:grid; gap:6px; margin:8px 0; }
+.checks { display:flex; flex-wrap:wrap; gap:4px 14px; }
+.checks label { display:flex; gap:4px; align-items:center; }
+.problems { background:var(--bad); color:var(--badink); border-radius:8px; padding:6px 10px; }
+.problems:empty { display:none; }
+#previewbox { display:none; }
+#previewbox.open { display:grid; gap:8px; }
+#previewbox pre { white-space:pre-wrap; word-break:break-all; background:var(--bg); border:1px solid var(--rule); border-radius:8px; padding:8px; margin:0; font:12px/1.5 ui-monospace, monospace; unicode-bidi: plaintext; }
+#previewrender table { border-collapse:collapse; }
+#previewrender td, #previewrender th { border:1px solid var(--rule); padding:3px 6px; unicode-bidi: plaintext; }
+#previewrender caption { font-weight:600; padding:4px; }
+</style>
+</head>
+<body>
+<header>
+  <b>R3 table review</b>
+  <span id="pageinfo" class="meta"></span>
+  <div class="prog" title="pages done"><div id="progbar" style="width:0"></div></div>
+  <span id="progtext" class="meta"></span>
+  <button id="prev">◀ Page</button><button id="next">Page ▶</button>
+</header>
+<main>
+  <section class="left">
+    <div class="card"><div class="imgwrap" id="pagewrap"><img id="pageimg" alt="page"></div>
+      <div class="meta" id="reason"></div></div>
+    <div class="card"><div class="meta">Selected cell on the scan</div><canvas id="zoom" width="600" height="140"></canvas></div>
+    <div class="card"><div class="imgwrap" id="cropwrap"><img id="cropimg" alt="table"></div></div>
+  </section>
+  <section class="card">
+    <div class="tabs" id="tabs"></div>
+    <div class="job" id="job"></div>
+    <div class="dirbox need" id="dirbox">
+      <div id="dirinfo" class="meta"></div>
+      <div class="toolbar" style="margin:0">
+        <button id="dirrtl" title="Alt+→">First column is on the right (rtl) <kbd>Alt →</kbd></button>
+        <button id="dirltr" title="Alt+←">First column is on the left (ltr) <kbd>Alt ←</kbd></button>
+        <span id="dirstate" class="meta"></span>
+      </div>
+    </div>
+    <div class="toolbar">
+      <button class="primary" id="accept" title="Ctrl+Enter">Accept table <kbd>Ctrl ↵</kbd></button>
+      <button id="nextflag" title="Tab">Next flagged cell <kbd>Tab</kbd></button>
+      <button id="header" title="Alt+H">Header row on/off <kbd>Alt H</kbd></button>
+      <button id="thcell" title="Alt+T">Row header cell on/off <kbd>Alt T</kbd></button>
+      <button id="thcol" title="Alt+L">Label column on/off <kbd>Alt L</kbd></button>
+      <button id="preview" title="Alt+P">Preview HTML <kbd>Alt P</kbd></button>
+      <button id="skiptable">Skip table</button>
+    </div>
+    <div class="toolbar" title="Shift+click a second cell to select a block of cells">
+      <span class="meta">Cells:</span>
+      <button id="merge" title="Alt+M">Merge <kbd>Alt M</kbd></button>
+      <button id="split" title="Alt+S">Split merged <kbd>Alt S</kbd></button>
+      <button id="colafter" title="Alt+C">Column after <kbd>Alt C</kbd></button>
+      <button id="coldel">Delete column</button>
+      <button id="rowafter" title="Alt+R">Row below <kbd>Alt R</kbd></button>
+      <button id="rowdel">Delete row</button>
+      <button id="undo" title="Alt+Z">Undo <kbd>Alt Z</kbd></button>
+      <button id="skippage">Skip page</button>
+    </div>
+    <div class="fields">
+      <label class="meta" for="caption">Title printed attached to the table (leave empty if there is none)</label>
+      <input type="text" id="caption" dir="auto">
+      <div class="checks">
+        <label><input type="checkbox" id="rowheader"> Row-header column</label>
+        <label><input type="checkbox" id="totals"> Totals row</label>
+        <label><input type="checkbox" id="mirror"> Label columns on both sides (bilingual mirror)</label>
+      </div>
+      <div class="checks" id="styled"><span class="meta">Styling:</span></div>
+    </div>
+    <div class="flags" id="flags"></div>
+    <div class="status" id="savestate"></div>
+    <div class="problems" id="problems"></div>
+    <div class="tscroll"><table class="g" id="grid"></table></div>
+    <div class="card" id="previewbox" style="margin-top:10px">
+      <div class="meta">What will be delivered (r3_format.to_html of this table). <button id="previewclose">Close</button></div>
+      <pre id="previewhtml" dir="ltr"></pre>
+      <div id="previewrender"></div>
+    </div>
+    <div class="panel" style="margin-top:10px">
+      <div class="meta" id="cellinfo">Click a cell. Enter adds a line break inside the cell. Coloured cells need a look: yellow = readers disagree, red = digits or a total do not match the PDF, purple = the second check reads it differently, gold underline = settled by the PDF-then-Gemini rule, thin gold edge = brackets, %, dashes or separators. Shift+click a second cell to select a block for Merge. The small numbers above the table are the columns in reading order.</div>
+      <div class="chips" id="chips"></div>
+      <label class="meta" for="note">Note on this table (structure problems, wrong box, anything for me to fix)</label>
+      <textarea id="note"></textarea>
+    </div>
+  </section>
+</main>
+<script>
+let queue = [], qi = 0, page = null, ti = 0, sel = null, anchor = null, saveTimer = null, history = [];
+const $ = id => document.getElementById(id);
+const STYLES = {highlighted_cell: "Highlighted single cell", coloured_column: "Coloured column", coloured_cell: "Coloured single cell",
+  header_fill: "Header fill", zebra_rows: "Zebra rows"};
+const DIRNAME = {rtl: "right to left (rtl): first column on the right", ltr: "left to right (ltr): first column on the left"};
+const api = (u, o) => fetch(u, o).then(async r => {
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(r.status); e.status = r.status; e.problems = (j.detail && j.detail.problems) || [String(j.detail || r.status)]; throw e; }
+  return j;
+});
+const post = (u, body) => api(u, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+const norm = s => String(s ?? "").replace(/\s+/g, " ").trim();
+const isDone = t => t.job === "done" || t.job === "wait";
+
+function cellLines(c) { return (c.lines && c.lines.length ? c.lines : [c.text || ""]).map(norm).filter(Boolean); }
+function cellText(c) { return cellLines(c).join("\n"); }
+function setLines(c, lines) {
+  lines = lines.map(norm).filter(Boolean);
+  if (lines.length > 1) c.lines = lines; else delete c.lines;
+  c.text = lines.join(" "); c.edited = true;
+}
+
+async function loadQueue(goto) {
+  const q = await api("/api/queue");
+  const all = q.pages, main = all.filter(p => !p.reserve), done = main.filter(p => p.done).length;
+  queue = location.search.includes("all") ? all : all.filter(p => !p.done);
+  if (!queue.length) queue = all;
+  $("progbar").style.width = (100 * done / Math.max(1, main.length)) + "%";
+  $("progtext").textContent = `${q.user}: ${q.first} tables wait for a first check · ${q.second} wait for your second check` +
+    (q.reserve_first ? ` · ${q.reserve_first} on reserve pages` : "") + ` · ${done} of ${main.length} pages done`;
+  if (goto !== undefined) qi = goto;
+  else { const i = queue.findIndex(p => !p.done); qi = i < 0 ? 0 : i; }
+  await loadPage();
+}
+async function loadPage() {
+  page = await api("/api/page/" + encodeURIComponent(queue[qi].id));
+  page.tables.forEach(t => { t.dirOk = false; });
+  ti = Math.max(0, page.tables.findIndex(t => t.job === "second"));
+  if (page.tables[ti].job !== "second") ti = Math.max(0, page.tables.findIndex(t => !isDone(t)));
+  $("pageinfo").textContent = `${qi + 1}/${queue.length} · ${page.id}${page.reserve ? " · reserve" : ""}`;
+  $("reason").textContent = `${page.kind}: ${page.reason || ""}`;
+  $("pageimg").src = "/img/page/" + encodeURIComponent(page.id);
+  $("pageimg").onload = drawBoxes;
+  renderTable();
+}
+function cur() { return page.tables[ti]; }
+function drawBoxes() {
+  document.querySelectorAll("#pagewrap .box").forEach(e => e.remove());
+  const img = $("pageimg"), s = img.clientWidth / page.size[0];
+  page.tables.forEach((t, i) => {
+    const d = document.createElement("div");
+    d.className = "box" + (i === ti ? " cur" : "");
+    const [x0, y0, x1, y1] = t.box;
+    Object.assign(d.style, {left: x0 * s + "px", top: y0 * s + "px", width: (x1 - x0) * s + "px", height: (y1 - y0) * s + "px"});
+    d.onclick = () => { ti = i; renderTable(); };
+    $("pagewrap").appendChild(d);
+  });
+}
+function flagsFor(c) { return (cur().flags || []).filter(f => f.r === c.r && f.c === c.c); }
+function renderJob(t) {
+  const split = `<span class="pill ${page.split === "eval" ? "eval" : ""}">${page.split}</span> <span class="meta">group: ${esc(page.group_name)}</span>`;
+  const by = t.labeller ? `labelled by <b>${esc(t.labeller)}</b>` : "not labelled by a person yet";
+  const txt = {
+    first: `<b>First check</b> · ${by}` + (t.status === "auto_ok" || (t.accepted_by && !t.labeller) ? ` · accepted by a rule or a model (${esc(t.accepted_by || t.status)}), which does not count in R3` : ""),
+    second: `<b>Second check</b> · ${by} · check every cell and the direction against the image`,
+    wait: `<b>Accepted by you</b> · waits for a second check by someone else`,
+    done: t.status === "skipped" || t.status === "not_table" ? `<b>Skipped</b> · ${esc(t.error || t.status)}` :
+      `<b>Done</b> · ${by}` + (t.checked_by ? ` · second check by <b>${esc(t.checked_by)}</b>` : ""),
+  }[t.job];
+  $("job").className = "job " + t.job;
+  $("job").innerHTML = `${txt} · ${split}`;
+  $("accept").innerHTML = (t.job === "second" ? "Confirm second check" : isDone(t) ? "Accept again" : "Accept table") + " <kbd>Ctrl ↵</kbd>";
+}
+function renderDir(t) {
+  const reasons = (t.dir_reasons || []).map(esc).join("; ");
+  $("dirinfo").innerHTML = `Look at the crop: which column is first in reading order? Proposal: <b>${t.proposal === "rtl" ? "rtl" : "ltr"}</b>` +
+    (reasons ? ` · pipeline notes: ${reasons}` : "") + (page.direction_hint ? ` · page hint: ${esc(page.direction_hint)}` : "") +
+    (t.dir_hint ? ` · layout hint: <b>${esc(t.dir_hint)}</b>` : "") +
+    ((t.dir_why || []).length ? ` (${t.dir_why.map(esc).join("; ")})` : "");
+  $("dirbox").className = "dirbox " + (t.dirOk ? "ok" : "need");
+  $("dirrtl").classList.toggle("on", t.dirOk && t.dir === "rtl");
+  $("dirltr").classList.toggle("on", t.dirOk && t.dir === "ltr");
+  $("dirstate").textContent = t.dirOk ? `Confirmed: ${DIRNAME[t.dir]}` : "Not confirmed yet: Accept is blocked until you press one.";
+  $("accept").disabled = !t.dirOk || !(t.grid && t.grid.cells);
+}
+function renderFields(t) {
+  const g = t.grid || {};
+  $("caption").value = g.caption || "";
+  $("rowheader").checked = !!g.row_header;
+  $("totals").checked = !!g.totals_row;
+  $("mirror").checked = !!g.mirror;
+  $("styled").querySelectorAll("input").forEach(b => b.checked = (g.styled || []).includes(b.value));
+  ["caption", "rowheader", "totals", "mirror"].forEach(id => $(id).disabled = !g.cells);
+}
+function renderTable() {
+  const t = cur();
+  if (t.proposal === undefined) t.proposal = t.dir;
+  $("tabs").innerHTML = page.tables.map((x, i) => `<button class="${i === ti ? "cur" : ""}" data-i="${i}">Table ${i + 1} ${x.job === "second" ? "· 2nd" : x.job === "first" ? "" : x.status === "skipped" || x.status === "not_table" ? "–" : "✓"}</button>`).join("");
+  $("tabs").querySelectorAll("button").forEach(b => b.onclick = () => { ti = +b.dataset.i; renderTable(); });
+  $("cropimg").src = "/img/table/" + encodeURIComponent(t.id);
+  $("problems").textContent = "";
+  $("previewbox").classList.remove("open");
+  drawBoxes(); renderJob(t); renderDir(t); renderFields(t);
+  const g = t.grid;
+  $("note").value = (g && g.note) || "";
+  const pf = (t.flags || []).filter(f => f.r === undefined);
+  $("flags").innerHTML = pf.map(f => `<span class="pill bad">${esc(f.note)}</span>`).join("") +
+    `<span class="pill ${t.clean ? "ok" : "warn"}">${t.clean ? "no flags" : (t.flags || []).filter(f => f.r !== undefined).length + " flagged cells"}</span>` +
+    (t.checked_by ? `<span class="pill ok">second check: ${esc(t.checked_by)}</span>` : "");
+  if (!g || !g.cells) { $("grid").innerHTML = `<tr><td>No table could be read: ${esc(t.error || "")}. Skip it or note what is wrong.</td></tr>`; return; }
+  $("grid").dir = t.dir === "rtl" ? "rtl" : "ltr";
+  const rows = {};
+  g.cells.forEach((c, i) => (rows[c.r] = rows[c.r] || []).push([c, i]));
+  let html = `<tr class="colnum">` + Array.from({length: nCols(g)}, (_, k) => `<td>${k + 1}</td>`).join("") + "</tr>";
+  Object.keys(rows).map(Number).sort((a, b) => a - b).forEach(r => {
+    html += "<tr>" + rows[r].sort((a, b) => a[0].c - b[0].c).map(([c, i]) => {
+      const fl = flagsFor(c), cls = [...fl.map(f => "f-" + f.kind), c.risky ? "risky" : ""].join(" ");
+      const tag = c.th ? "th" : "td";
+      return `<${tag} data-i="${i}" class="${cls}" contenteditable="true"${c.rs > 1 ? ` rowspan="${c.rs}"` : ""}${c.cs > 1 ? ` colspan="${c.cs}"` : ""}>${esc(cellText(c))}</${tag}>`;
+    }).join("") + "</tr>";
+  });
+  $("grid").innerHTML = html;
+  $("grid").parentElement.scrollLeft = t.dir === "rtl" ? $("grid").scrollWidth : 0;
+  $("grid").querySelectorAll("[data-i]").forEach(el => {
+    el.onmousedown = e => { if (e.shiftKey && sel !== null) { e.preventDefault(); setRange(sel, +el.dataset.i); } };
+    el.onfocus = () => { anchor = null; select(+el.dataset.i); };
+    el.onkeydown = e => { if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) { e.preventDefault(); document.execCommand("insertLineBreak"); } };
+    el.oninput = () => { setLines(g.cells[+el.dataset.i], el.innerText.split("\n")); queueSave(); };
+  });
+  sel = null; $("chips").innerHTML = "";
+}
+function select(i) {
+  const t = cur(), c = t.grid.cells[i];
+  document.querySelectorAll("#grid .sel").forEach(e => e.classList.remove("sel"));
+  const el = $("grid").querySelector(`[data-i="${i}"]`); if (el) el.classList.add("sel");
+  sel = i;
+  const fl = flagsFor(c);
+  $("cellinfo").innerHTML = `Row ${c.r + 1}, column ${c.c + 1}` + (c.th ? " · header cell" : "") + (c.how ? ` · decided by ${esc(c.how)}` : "") +
+    (fl.length ? " · " + fl.map(f => `<b>${esc(f.note)}</b>`).join(" · ") : "");
+  const rd = Object.assign({}, c.readings || {}), seen = new Map();
+  fl.filter(f => f.choice !== undefined).forEach(f => rd["second check"] = f.choice);
+  for (const [k, v] of Object.entries(rd)) { if (v === null || v === undefined) continue; const key = norm(v); seen.set(key, (seen.get(key) ? seen.get(key) + ", " : "") + k); }
+  $("chips").innerHTML = [...seen].map(([v, who]) => `<span class="chip" data-v="${esc(v)}">${esc(v) || "(empty)"}<small>${esc(who)}</small></span>`).join("");
+  $("chips").querySelectorAll(".chip").forEach(ch => ch.onclick = () => {
+    setLines(c, [ch.dataset.v]); el.textContent = cellText(c); queueSave(); nextFlag();
+  });
+  drawZoom(c);
+}
+function drawZoom(c) {
+  const img = $("cropimg"), cv = $("zoom"), ctx = cv.getContext("2d");
+  document.querySelectorAll("#cropwrap .cellbox").forEach(e => e.remove());
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!c.box || !img.naturalWidth) return;
+  const [x0, y0, x1, y1] = c.box, pad = 6, w = x1 - x0 + 2 * pad, h = y1 - y0 + 2 * pad;
+  const s = Math.min(cv.width / w, 3);
+  cv.height = Math.min(220, Math.max(40, h * s));
+  ctx.drawImage(img, x0 - pad, y0 - pad, w, h, 0, 0, w * s, h * s);
+  const k = img.clientWidth / img.naturalWidth, d = document.createElement("div");
+  d.className = "cellbox";
+  Object.assign(d.style, {left: x0 * k + "px", top: y0 * k + "px", width: (x1 - x0) * k + "px", height: (y1 - y0) * k + "px"});
+  $("cropwrap").appendChild(d);
+}
+function nextFlag(back) {
+  const t = cur(); if (!t.grid || !t.grid.cells) return;
+  const order = t.grid.cells.map((c, i) => [c, i]).sort((a, b) => a[0].r - b[0].r || a[0].c - b[0].c);
+  const flagged = order.filter(([c]) => flagsFor(c).length || c.risky).map(([, i]) => i);
+  if (!flagged.length) { $("accept").focus(); return; }
+  const pos = flagged.indexOf(sel);
+  const nxt = flagged[(pos + (back ? -1 : 1) + flagged.length) % flagged.length];
+  $("grid").querySelector(`[data-i="${nxt}"]`).focus();
+}
+function queueSave() {
+  clearTimeout(saveTimer);
+  $("savestate").textContent = "Saving…";
+  saveTimer = setTimeout(() => save("save").catch(e => { $("savestate").textContent = "Not saved: " + e.problems.join("; "); }), 600);
+}
+async function save(action, extra = {}) {
+  const t = cur();
+  if (t.grid) { t.grid.note = $("note").value; t.grid.dir = t.dir; }
+  const r = await post("/api/table/" + encodeURIComponent(t.id), {action, grid: t.grid, dir_confirmed: !!t.dirOk, ...extra});
+  t.status = r.status; t.job = r.job;
+  $("savestate").textContent = "Saved " + new Date().toLocaleTimeString();
+  return r;
+}
+function showProblems(list) { $("problems").innerHTML = list.length ? "Not saved as accepted: " + list.map(esc).join(" · ") : ""; }
+async function goNext() {
+  const nextT = page.tables.findIndex(x => !isDone(x));
+  if (nextT >= 0) { ti = nextT; renderTable(); } else { await loadQueue(); }
+}
+async function accept() {
+  const t = cur();
+  if (!t.grid || !t.grid.cells) return;
+  if (!t.dirOk) { showProblems(["confirm the direction first: press rtl or ltr after looking at which column is first on the page"]); return; }
+  clearTimeout(saveTimer);
+  const was = t.job, by = t.labeller;
+  try { await save(was === "second" ? "confirm" : "accept"); }
+  catch (e) { showProblems(e.problems); $("savestate").textContent = ""; return; }
+  if (was === "second") t.checked_by = page.user; else { t.labeller = page.user; t.checked_by = null; }
+  if (was === "second") t.labeller = by;
+  await goNext();
+}
+function mirror(t) {
+  const g = t.grid, n = nCols(g), at = {};
+  g.cells.forEach(c => at[c.r + ":" + c.c] = c);
+  t.flags = (t.flags || []).map(f => { if (f.r === undefined) return f; const c = at[f.r + ":" + f.c]; return c ? {...f, c: n - f.c - c.cs} : null; }).filter(Boolean);
+  g.cells.forEach(c => c.c = n - c.c - c.cs);
+  g.flipped = !g.flipped;
+}
+function setDir(d) {
+  const t = cur(); if (!t.grid || !t.grid.cells) return;
+  if ((t.dir === "rtl" ? "rtl" : "ltr") !== d) mirror(t);
+  t.dir = d; t.grid.dir = d; t.dirOk = true;
+  queueSave(); renderTable();
+}
+function toggleHeader() {
+  const t = cur(); if (sel === null || !t.grid) return;
+  const r = t.grid.cells[sel].r, rowCells = t.grid.cells.filter(c => c.r === r), on = !rowCells.every(c => c.th);
+  rowCells.forEach(c => c.th = on); queueSave(); renderTable();
+}
+function headRows(g) {
+  const rows = {}; g.cells.forEach(c => (rows[c.r] = rows[c.r] || []).push(c));
+  let run = 0;
+  for (let r = 0; r < nRows(g); r++) {
+    const cs = rows[r] || [];
+    if (cs.length && cs.every(c => c.th)) run = r + 1;
+    else if (cs.length || run < r) break;
+    else run = r + 1;
+  }
+  while (run && g.cells.some(c => c.r < run && c.r + c.rs > run)) run--;
+  return run;
+}
+function toggleCellTh() {
+  const t = cur(); if (sel === null || !t.grid) return;
+  const i = sel, c = t.grid.cells[i]; c.th = !c.th; c.edited = true;
+  queueSave(); renderTable(); $("grid").querySelector(`[data-i="${i}"]`).focus();
+}
+function toggleLabelColumn() {
+  const t = cur(); if (sel === null || !t.grid) return;
+  const i = sel, g = t.grid, col = g.cells[i].c, hr = headRows(g);
+  const cells = g.cells.filter(c => c.c === col && c.r >= hr), on = !cells.every(c => c.th);
+  cells.forEach(c => { c.th = on; c.edited = true; });
+  queueSave(); renderTable(); $("grid").querySelector(`[data-i="${i}"]`).focus();
+  $("cellinfo").textContent = `Column ${col + 1}: ${cells.length} body cells are now ${on ? "row headers (th)" : "plain cells (td)"}.`;
+}
+async function preview() {
+  const t = cur(); if (!t.grid || !t.grid.cells) return;
+  t.grid.dir = t.dir;
+  const r = await post("/api/preview", {grid: t.grid});
+  $("previewhtml").textContent = r.html;
+  $("previewrender").innerHTML = r.problems.length ? "" : r.html;
+  showProblems(r.problems);
+  $("previewbox").classList.add("open");
+  $("previewbox").scrollIntoView({block: "nearest"});
+}
+// ---- structure edits: merge, split, insert and delete rows and columns ----
+function nCols(g) { return Math.max(0, ...g.cells.map(c => c.c + c.cs)); }
+function nRows(g) { return Math.max(0, ...g.cells.map(c => c.r + c.rs)); }
+function setRange(a, b) {
+  const g = cur().grid, A = g.cells[a], B = g.cells[b];
+  anchor = {r0: Math.min(A.r, B.r), c0: Math.min(A.c, B.c), r1: Math.max(A.r + A.rs, B.r + B.rs) - 1, c1: Math.max(A.c + A.cs, B.c + B.cs) - 1};
+  document.querySelectorAll("#grid .range").forEach(e => e.classList.remove("range"));
+  g.cells.forEach((c, i) => { if (inRange(c)) $("grid").querySelector(`[data-i="${i}"]`).classList.add("range"); });
+  $("cellinfo").textContent = `Block rows ${anchor.r0 + 1}-${anchor.r1 + 1}, columns ${anchor.c0 + 1}-${anchor.c1 + 1}: press Merge.`;
+}
+function inRange(c) { return anchor && c.r >= anchor.r0 && c.r + c.rs - 1 <= anchor.r1 && c.c >= anchor.c0 && c.c + c.cs - 1 <= anchor.c1; }
+function snapshot() { const t = cur(); history.push({tid: t.id, grid: JSON.stringify(t.grid), flags: JSON.stringify(t.flags)}); if (history.length > 50) history.shift(); }
+function changed(msg, keep) {
+  const t = cur(); t.grid.structure_edited = true; t.grid.n_rows = nRows(t.grid); t.grid.n_cols = nCols(t.grid);
+  queueSave(); renderTable();
+  const i = keep ? t.grid.cells.indexOf(keep) : -1;
+  if (i >= 0) { const el = $("grid").querySelector(`[data-i="${i}"]`); if (el) el.focus(); }
+  $("cellinfo").textContent = msg;
+}
+function unionBox(cs) { const b = cs.map(c => c.box).filter(Boolean); if (!b.length) return null;
+  return [Math.min(...b.map(x => x[0])), Math.min(...b.map(x => x[1])), Math.max(...b.map(x => x[2])), Math.max(...b.map(x => x[3]))]; }
+function moveFlags(fn) { const t = cur(); t.flags = (t.flags || []).map(f => f.r === undefined ? f : fn(f)).filter(Boolean); }
+function merge() {
+  const t = cur(), g = t.grid; if (!g || !anchor) { alert("Click a cell, then Shift+click another to select a block."); return; }
+  const inside = g.cells.filter(inRange);
+  const area = inside.reduce((s, c) => s + c.rs * c.cs, 0), want = (anchor.r1 - anchor.r0 + 1) * (anchor.c1 - anchor.c0 + 1);
+  if (inside.length < 2 || area !== want) { alert("The block cuts through a merged cell. Select a block whose edges follow the cells."); return; }
+  snapshot();
+  inside.sort((a, b) => a.r - b.r || a.c - b.c);
+  const keep = inside[0], lines = [];
+  [...new Set(inside.map(c => c.r))].forEach(r => {
+    const row = inside.filter(c => c.r === r);
+    if (row.length === 1) lines.push(...cellLines(row[0])); else lines.push(row.map(c => cellLines(c).join(" ")).filter(Boolean).join(" "));
+  });
+  setLines(keep, lines);
+  keep.rs = anchor.r1 - anchor.r0 + 1; keep.cs = anchor.c1 - anchor.c0 + 1; keep.box = unionBox(inside);
+  g.cells = g.cells.filter(c => c === keep || !inside.includes(c));
+  moveFlags(f => (f.r >= anchor.r0 && f.r <= anchor.r1 && f.c >= anchor.c0 && f.c <= anchor.c1 && !(f.r === keep.r && f.c === keep.c)) ? null : f);
+  anchor = null; changed("Merged: cells from different rows became lines of the cell, cells of one row were joined with a space. Undo with Alt+Z.", keep);
+}
+function split() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  const c = g.cells[sel]; if (c.rs === 1 && c.cs === 1) { alert("This cell is not merged. To split its text into two cells, add a column or row first."); return; }
+  snapshot();
+  for (let dr = 0; dr < c.rs; dr++) for (let dc = 0; dc < c.cs; dc++) if (dr || dc)
+    g.cells.push({r: c.r + dr, c: c.c + dc, rs: 1, cs: 1, th: c.th, text: "", edited: true});
+  c.rs = 1; c.cs = 1; c.edited = true; changed("Split into single cells; the text stays in the first one.", c);
+}
+function insertCol() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  snapshot();
+  const s = g.cells[sel], at = s.c + s.cs;
+  const covered = new Set();
+  g.cells.forEach(c => { if (c.c >= at) c.c += 1; else if (c.c + c.cs > at) { c.cs += 1; for (let dr = 0; dr < c.rs; dr++) covered.add(c.r + dr); } });
+  for (let r = 0; r < nRows(g); r++) if (!covered.has(r)) g.cells.push({r, c: at, rs: 1, cs: 1, th: g.cells.some(x => x.r === r && x.th), text: "", edited: true});
+  moveFlags(f => f.c >= at ? {...f, c: f.c + 1} : f);
+  changed(`Column added after column ${at}. Type or paste the split text into it.`, s);
+}
+function deleteCol() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  const col = g.cells[sel].c; if (!confirm(`Delete column ${col + 1}? Text in its single cells is lost.`)) return;
+  snapshot();
+  g.cells = g.cells.filter(c => !(c.c === col && c.cs === 1));
+  g.cells.forEach(c => { if (c.c > col) c.c -= 1; else if (c.c + c.cs > col) c.cs -= 1; });
+  moveFlags(f => f.c === col ? null : f.c > col ? {...f, c: f.c - 1} : f);
+  changed(`Column ${col + 1} deleted.`);
+}
+function insertRow() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  snapshot();
+  const s = g.cells[sel], at = s.r + s.rs;
+  const covered = new Set();
+  g.cells.forEach(c => { if (c.r >= at) c.r += 1; else if (c.r + c.rs > at) { c.rs += 1; for (let dc = 0; dc < c.cs; dc++) covered.add(c.c + dc); } });
+  for (let col = 0; col < nCols(g); col++) if (!covered.has(col)) g.cells.push({r: at, c: col, rs: 1, cs: 1, th: false, text: "", edited: true});
+  moveFlags(f => f.r >= at ? {...f, r: f.r + 1} : f);
+  changed(`Row added below row ${at}.`, s);
+}
+function deleteRow() {
+  const t = cur(), g = t.grid; if (!g || sel === null) return;
+  const row = g.cells[sel].r; if (!confirm(`Delete row ${row + 1}?`)) return;
+  snapshot();
+  g.cells = g.cells.filter(c => !(c.r === row && c.rs === 1));
+  g.cells.forEach(c => { if (c.r > row) c.r -= 1; else if (c.r + c.rs > row) c.rs -= 1; });
+  moveFlags(f => f.r === row ? null : f.r > row ? {...f, r: f.r - 1} : f);
+  changed(`Row ${row + 1} deleted.`);
+}
+function undo() {
+  const t = cur(); for (let k = history.length - 1; k >= 0; k--) if (history[k].tid === t.id) {
+    const h = history.splice(k, 1)[0]; t.grid = JSON.parse(h.grid); t.flags = JSON.parse(h.flags); queueSave(); renderTable(); return; }
+}
+$("styled").insertAdjacentHTML("beforeend", Object.entries(STYLES).map(([k, v]) => `<label><input type="checkbox" value="${k}"> ${v}</label>`).join(""));
+$("styled").querySelectorAll("input").forEach(b => b.onchange = () => {
+  const g = cur().grid; if (!g) return;
+  g.styled = [...$("styled").querySelectorAll("input")].filter(x => x.checked).map(x => x.value); queueSave();
+});
+$("caption").oninput = () => { const g = cur().grid; if (g) { g.caption = $("caption").value; queueSave(); } };
+$("rowheader").onchange = () => { const g = cur().grid; if (g) { g.row_header = $("rowheader").checked; queueSave(); } };
+$("totals").onchange = () => { const g = cur().grid; if (g) { g.totals_row = $("totals").checked; queueSave(); } };
+$("mirror").onchange = () => { const g = cur().grid; if (g) { g.mirror = $("mirror").checked; queueSave(); } };
+$("merge").onclick = merge; $("split").onclick = split; $("colafter").onclick = insertCol; $("coldel").onclick = deleteCol;
+$("rowafter").onclick = insertRow; $("rowdel").onclick = deleteRow; $("undo").onclick = undo;
+$("accept").onclick = accept;
+$("nextflag").onclick = () => nextFlag();
+$("dirrtl").onclick = () => setDir("rtl");
+$("dirltr").onclick = () => setDir("ltr");
+$("header").onclick = toggleHeader;
+$("thcell").onclick = toggleCellTh;
+$("thcol").onclick = toggleLabelColumn;
+$("preview").onclick = preview;
+$("previewclose").onclick = () => $("previewbox").classList.remove("open");
+$("note").oninput = () => queueSave();
+$("skiptable").onclick = async () => { const why = prompt("Why skip this table?"); if (why === null) return; clearTimeout(saveTimer); await save("skip", {reason: why}); await goNext(); };
+$("skippage").onclick = async () => { const why = prompt("Why skip this page? A reserve page takes its place."); if (why === null) return;
+  await post("/api/page/" + encodeURIComponent(page.id), {action: "skip", note: why}); await loadQueue(); };
+$("prev").onclick = () => { qi = (qi - 1 + queue.length) % queue.length; loadPage(); };
+$("next").onclick = () => { qi = (qi + 1) % queue.length; loadPage(); };
+document.addEventListener("keydown", e => {
+  const typing = ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName);
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); accept(); }
+  else if (e.key === "Tab" && !typing) { e.preventDefault(); nextFlag(e.shiftKey); }
+  else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); setDir("rtl"); }
+  else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); setDir("ltr"); }
+  else if (e.altKey && e.code === "KeyH") { e.preventDefault(); toggleHeader(); }
+  else if (e.altKey && e.code === "KeyT") { e.preventDefault(); toggleCellTh(); }
+  else if (e.altKey && e.code === "KeyL") { e.preventDefault(); toggleLabelColumn(); }
+  else if (e.altKey && e.code === "KeyP") { e.preventDefault(); preview(); }
+  else if (e.altKey && e.code === "KeyM") { e.preventDefault(); merge(); }
+  else if (e.altKey && e.code === "KeyS") { e.preventDefault(); split(); }
+  else if (e.altKey && e.code === "KeyC") { e.preventDefault(); insertCol(); }
+  else if (e.altKey && e.code === "KeyR") { e.preventDefault(); insertRow(); }
+  else if (e.altKey && e.code === "KeyZ") { e.preventDefault(); undo(); }
+});
+window.addEventListener("resize", drawBoxes);
+loadQueue();
+</script>
+</body>
+</html>

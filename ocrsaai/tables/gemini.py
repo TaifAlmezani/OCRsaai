@@ -16,6 +16,13 @@ boundaries from the PDF grid or the table model, else white gaps in the image, s
 after the first is sent with the table's header rows on top for context, and Gemini writes only the body
 rows below them. The bands are joined into one grid; a band whose width differs is listed in the problems.
 The first (looping) answer is kept as source "gemini_loop" so its cost still counts.
+
+Prompt r3 (gemini.prompt_version: r3, set only by R3 batches) asks for the format of the data request (DATA_REQUEST
+v6.2, 1.2): dir="rtl" or dir="ltr" always, from the layout; row-label cells in the body are <th>; <br> between
+the printed lines of a cell; <caption> only for a title printed attached to the table. Its answers are read with
+r3_format.from_html, so the grid keeps cell lines, body th and caption; in bands, the header rows of a band are
+the rows inside its <thead>, later bands keep their body th and lines, and the joined grid keeps band 1's
+caption. Answers of the other prompt versions are read with grid.from_html as before.
 """
 from __future__ import annotations
 
@@ -25,13 +32,14 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 
 import cv2
 import httpx
 import numpy as np
 
-from . import grid
+from . import grid, r3_format
 from .common import add_cfg_args, batch_dir, load_cfg, local
 from .db import DB
 
@@ -57,7 +65,41 @@ rows in <tbody>, with the same columns and direction as the header. Rows cut by 
 BAND_FIRST = """
 
 This image is the first band of rows of a longer table: write its header rows and the body rows you see."""
-PROMPTS = {"t1": PROMPT, "t2": PROMPT + NOT_TABLE_RULE}
+PROMPT_R3 = """Write the table in this image as one HTML table, for OCR training labels. Output only the HTML.
+
+Rules:
+1. Header rows go in <thead> as <th> cells. All other rows go in <tbody>. In the body, a cell that labels its row (the row-label cell, such as the item, region or year the row is about) is <th>; every other body cell is <td>.
+2. Always write <table dir="rtl"> or <table dir="ltr">. The direction follows how the table is laid out on the page, never its language: an Arabic table can be laid out left to right. The first column is the column of row labels or serial numbers (م, No., #, 1 2 3 ...). If it stands on the right, write dir="rtl" and start every row with its rightmost cell. If it stands on the left, write dir="ltr" and start every row with its leftmost cell. If label columns stand on both sides (Arabic labels on the right, English labels on the left), decide by the order of the data columns: years, months or other sequences running from the left mean ltr, running from the right mean rtl. If nothing decides, write dir="rtl".
+3. Merged cells: use rowspan and colspan exactly as printed. Write a merged cell once, in the first row and column it covers.
+4. Copy every cell exactly as printed: the same digits (Arabic-Indic ٠١٢٣ or Latin 0123), thousands and decimal separators, brackets, %, dashes, dots, Latin words and units. Write text in logical (typed) order, not visual order. Do not translate, correct, normalise or add diacritics.
+5. A cell printed on more than one line: write its lines top to bottom with <br> between them. A cell printed on one line has no <br>.
+6. An empty cell is <td></td>. Never drop a cell.
+7. If a title is printed attached to the table and is fully visible in the image, write it as <caption> right after the <table> tag. Otherwise write no caption. Unit lines above the table and notes or sources below it are not part of the table. Leave them out.
+8. If the image is turned sideways, read the table as if it were upright.
+9. Use no CSS and no attributes other than dir, rowspan and colspan. No spaces or new lines between tags. No explanation.
+10. If the image is not a table of rows and columns (for example a bar chart, a line or pie chart, a map, a diagram, an infographic or running text), output only <not_table/>."""
+BAND_HEADER_R3 = """
+
+This image is a band of rows cut from a longer table. The strip above the red line is the table's header,
+repeated only so you know the columns: do not write it. Write only the rows below the red line, in <tbody>,
+with the same columns and direction as the header. Write no caption. Rows cut by the edge do not occur."""
+BAND_PLAIN = "\n\nThis image is a band of rows cut from a longer table. Write only the rows you see, all as <td> rows in <tbody>."
+BAND_PLAIN_R3 = "\n\nThis image is a band of rows cut from a longer table. Write only the rows you see, in <tbody>. Write no caption."
+PROMPTS = {"t1": PROMPT, "t2": PROMPT + NOT_TABLE_RULE, "r3": PROMPT_R3}
+R3_PROMPTS = {"r3"}
+
+
+def parse(h: str, prompt_version: str) -> dict:
+    return r3_format.from_html(h) if prompt_version in R3_PROMPTS else grid.from_html(h)
+
+
+def head_count(h: str, g: dict, prompt_version: str) -> int:
+    """Header rows of an answer: the rows inside <thead> for r3 (a body row of row labels is all <th> too),
+    else the leading run of all-th rows."""
+    if prompt_version not in R3_PROMPTS:
+        return grid.header_rows(g)
+    m = re.search(r"<thead\b[^>]*>(.*?)</thead>", h, re.S | re.I)
+    return len(re.findall(r"<tr\b", m.group(1), re.I)) if m else 0
 
 
 def b64png(img) -> str:
@@ -135,7 +177,7 @@ async def read_whole(caller: Caller, db: DB, t, prompt_version: str) -> None:
         db.put(t["id"], "gemini", False, {"raw": a["text"][:4000], **meta}, error="no_table", usd=a["usd"],
                seconds=time.time() - t0)
         return
-    g = grid.from_html(h)
+    g = parse(h, prompt_version)
     loop = a["finish"] == "length" or grid.repeated_rows(g)
     db.put(t["id"], "gemini", not loop, {"html": h, "grid": g, **meta}, error="loop" if loop else "",
            usd=a["usd"], seconds=time.time() - t0)
@@ -201,13 +243,16 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
         db.put(t["id"], "gemini", False, {"bands": [list(b) for b in bands]}, usd=usd,
                error=f"band 1: {first.get('error') or 'no_table'}", seconds=time.time() - t0)
         return
-    g1 = grid.from_html(grid.extract_table(first["text"]))
+    h1 = grid.extract_table(first["text"])
+    g1 = parse(h1, prompt_version)
     parts.append(g1)
-    n_head = grid.header_rows(g1)
+    n_head = head_count(h1, g1, prompt_version)
     # header strip: the first band down to the bottom of its header rows (row edges when known)
     tops = row_edges(db, t, img.shape[0])
     head_bottom = int(tops[n_head]) if n_head and len(tops) > n_head else 0
     head = img[0:head_bottom] if head_bottom > 10 else None
+
+    r3 = prompt_version in R3_PROMPTS
 
     async def one(a, b):
         body = img[a:b]
@@ -215,13 +260,13 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
             line = np.zeros((4, img.shape[1], 3), np.uint8)
             line[:] = (0, 0, 255)
             body = np.vstack([head, line, body])
-            text = PROMPTS[prompt_version] + BAND_HEADER
+            text = PROMPTS[prompt_version] + (BAND_HEADER_R3 if r3 else BAND_HEADER)
         else:
-            text = PROMPTS[prompt_version] + "\n\nThis image is a band of rows cut from a longer table. Write only the rows you see, all as <td> rows in <tbody>."
+            text = PROMPTS[prompt_version] + (BAND_PLAIN_R3 if r3 else BAND_PLAIN)
         return await caller.ask(text, b64png(body))
 
     rest = await asyncio.gather(*(one(a, b) for a, b in bands[1:]))
-    problems = []
+    problems, heads = [], []
     for k, r in enumerate(rest, 2):
         usd += r.get("usd", 0.0)
         h = grid.extract_table(r.get("text", "")) if "error" not in r else None
@@ -229,25 +274,27 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
             db.put(t["id"], "gemini", False, {"bands": [list(b) for b in bands]}, usd=usd,
                    error=f"band {k}: {r.get('error') or 'no_table'}", seconds=time.time() - t0)
             return
-        parts.append(grid.from_html(h))
+        parts.append(parse(h, prompt_version))
+        heads.append(head_count(h, parts[-1], prompt_version))
     # join: band 1 as is, later bands' body rows appended below
     cells = [dict(c) for c in g1["cells"]]
     r0 = g1["n_rows"]
-    for k, g in enumerate(parts[1:], 2):
-        hk = grid.header_rows(g)
+    for k, (g, hk) in enumerate(zip(parts[1:], heads), 2):
         if g["n_cols"] != g1["n_cols"]:
             problems.append(f"band {k} has {g['n_cols']} columns, band 1 has {g1['n_cols']}")
         for c in g["cells"]:
             if c["r"] < hk:
                 continue  # Gemini wrote the context header again
-            cells.append({**c, "r": c["r"] - hk + r0, "th": False})
+            cells.append({**c, "r": c["r"] - hk + r0, "th": bool(r3 and c["th"])})
         r0 += g["n_rows"] - hk
-    joined = grid.from_cells({"dir": g1.get("dir"), "cells": cells})
+    joined = grid.from_cells({"dir": g1.get("dir"), "cells": cells,
+                              **({"caption": g1["caption"]} if r3 and g1.get("caption") else {})})
     joined["problems"] = problems + joined["problems"]
     meta = {"model": caller.cfg["model"], "prompt": prompt_version, "effort": caller.cfg["effort"],
             "bands": [list(b) for b in bands], "banded": True}
     loop = grid.repeated_rows(joined)
-    db.put(t["id"], "gemini", not loop, {"html": grid.to_html(joined), "grid": joined, **meta},
+    html = r3_format.to_html(joined) if r3 else grid.to_html(joined)
+    db.put(t["id"], "gemini", not loop, {"html": html, "grid": joined, **meta},
            error="loop" if loop else "", usd=usd, seconds=time.time() - t0)
 
 

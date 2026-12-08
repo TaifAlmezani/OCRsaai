@@ -12,6 +12,8 @@ Tables the decide.accept rules allow are saved as status auto_ok with final.by =
 else is needs_review. Red flags (digits, totals) and structure flags always go to a person. Then
 review.sample_pages fully accepted pages, picked at random, go back to review as a check of the rules.
 Person-reviewed tables are never touched.
+Cell lines (R3 prompt): a cell whose final text is not Gemini's text loses Gemini's lines (the reviewer adds the
+breaks again); the table's caption is kept. A table with no flag at all is accepted only by accept.all_agree.
 """
 from __future__ import annotations
 
@@ -147,6 +149,8 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
             if digits_key(c["text"]) not in (d, d[::-1]):
                 flags.append({"r": c["r"], "c": c["c"], "kind": "digits",
                               "note": f"PDF digits under this cell: {d or 'none'}"})
+        if "lines" in c and c["text"] != gm:
+            del c["lines"]
         if RISKY.search(c["text"] or ""):
             c["risky"] = True
     only = sum(1 for c in g["cells"] if c.get("how") == "gemini only")
@@ -160,7 +164,8 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
     if not strong:
         if not kinds and acc["all_agree"]:
             accept = "all sources agree"
-        elif kinds <= {"gemini_only", "rule"} and (acc["gemini_only_clean"] or "gemini_only" not in kinds) \
+        elif kinds and kinds <= {"gemini_only", "rule"} \
+                and (acc["gemini_only_clean"] or "gemini_only" not in kinds) \
                 and (acc["rule_settled"] or "rule" not in kinds):
             accept = " + ".join(x for x, k in (("Gemini-only cells, nothing else flagged", "gemini_only"),
                                                  ("disputed cells settled by the PDF-then-Gemini rule", "rule"))

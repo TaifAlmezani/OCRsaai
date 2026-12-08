@@ -1,0 +1,275 @@
+"""Exports person-saved tables as the R3 delivery of the data request (DATA_REQUEST v6.2, 1.5 and R3).
+
+  python -m ocrsaai.tables.r3_export --batches batch1 [batch2 ...] --out <dir> [--people <yaml>]
+                                     [--dry-run-allow-unchecked]
+
+Writes into <dir>:
+  r3_tables.jsonl     one row per table, the fields of request 1.5 plus group_name, page_image, table_box_in_page,
+                      source_doc_type, has_spans, header_rows, mirror_layout (final.mirror: label columns on both
+                      sides, the bilingual mirror layout, saved by the review page; false when not saved)
+  images/<id>.png     the table cut from the page image at full resolution and turned upright (as export.py)
+  pages/<page>.png    the page each table comes from
+  hashes.jsonl        id, sha256 of the table image file, 64-bit dHash (16 hex digits) for the overlap check
+  export_report.md    counts, and every table left out with its reason
+
+Which tables go out: status reviewed and final.by is a name in the people file (a person saved it in the review
+page). Tables accepted by a rule or a model (final.by "claude..." or "auto:..."), not finished, skipped, or saved
+by a name the people file does not know are left out and counted by reason. The people file (YAML, default
+DATA_ROOT/tables/r3/people.yaml) maps the names saved in the database to ids, e.g. "T: L01"; the rows carry ids
+only. labeller = id of final.by; checked_by = id of final.checked_by (the second checker, written later by the
+review page) or null. A table whose labeller and checker are the same person is left out.
+
+split_of(group): about 25% of the groups are eval, drawn per group with seed 20261206 (request 1.6), so a group's
+side does not depend on which other groups exist. Every group's side is kept in DATA_ROOT/tables/r3/splits.json,
+read first and only ever added to, so a group keeps its side forever. An eval table without a second checker is
+left out ("eval, waiting for the second check"). --dry-run-allow-unchecked exports those with checked_by null for
+rehearsals; the report then says on its first line that the output must not be delivered.
+
+group_of(rec) gives the group and a readable name (JSONL fields group and group_name). A GASTAT group is the
+publication series, because the bulletins of one series share a template: "gastat:s_" + the first 10 hex digits
+of the sha1 of the series string in DATA_ROOT/doc9_gastat/manifest.jsonl (matched on the PDF path), named by the
+series; a GASTAT PDF that is not in the manifest or has no series keeps "gastat:<pdf stem>". An Umm Al-Qura group
+is the gazette issue, "ummalqura:<pdf stem>", named "issue <pdf stem>". Any other source gets
+"<source>:<pdf stem>". language is "ar"; languages is
+["ar", "en"] when the table has at least 3 Latin words and they are at least 10% of the words with letters (a
+word is a run without spaces; Latin = two or more Latin letters, Arabic = any Arabic letter). The tables.db files
+are opened read-only.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import random
+import re
+import shutil
+import sqlite3
+from collections import Counter
+from datetime import date
+from pathlib import Path
+
+import cv2
+import yaml
+
+from . import r3_format
+from .common import DATA, local, to_data_rel
+
+R3 = DATA / "tables" / "r3"
+SPLITS = R3 / "splits.json"
+MANIFEST = DATA / "doc9_gastat" / "manifest.jsonl"
+SEED = 20261206
+EVAL_SHARE = 0.25
+ROT = {90: cv2.ROTATE_90_COUNTERCLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_CLOCKWISE}
+LICENCE = {
+    "gastat": "GASTAT Use Policy 1.2.2: reuse with credit, changes marked, not official GASTAT statistics "
+              "(https://www.stats.gov.sa/ar/use-policy)",
+    "ummalqura": "Umm Al-Qura site terms with written approval of 2026-11-25: personal, non-commercial use; "
+                 "not the official text",
+}
+DOC_TYPE = {"gastat": "statistical_bulletin", "ummalqura": "official_gazette"}
+REHEARSAL = "REHEARSAL ONLY: eval rows without a second check were let through (--dry-run-allow-unchecked). " \
+            "This output must not be delivered."
+LATIN = re.compile(r"[A-Za-z].*[A-Za-z]")
+ARABIC = re.compile(r"[؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿]")
+
+
+def draw(group: str) -> str:
+    return "eval" if random.Random(f"{SEED}:{group}").random() < EVAL_SHARE else "train"
+
+
+def split_of(group: str, registry: Path | None = None, record: bool = True) -> str:
+    """The side of a group: the registry's answer when it has one, else the draw, added to the registry
+    (default: SPLITS as it is at call time)."""
+    registry = registry or SPLITS
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    with open(registry.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        reg = json.loads(registry.read_text()) if registry.exists() else \
+            {"seed": SEED, "eval_share": EVAL_SHARE, "rule": 'random.Random(f"{seed}:{group}").random() < eval_share',
+             "groups": {}}
+        if group in reg["groups"]:
+            return reg["groups"][group]["split"]
+        side = draw(group)
+        if record:
+            reg["groups"][group] = {"split": side, "added": date.today().isoformat()}
+            tmp = registry.with_suffix(".tmp")
+            tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=1))
+            tmp.replace(registry)
+        return side
+
+
+_series: dict[str, dict[str, str]] = {}
+
+
+def gastat_series(manifest: Path) -> dict[str, str]:
+    """Data-root-relative PDF path -> series, read once per manifest file."""
+    key = str(manifest)
+    if key not in _series:
+        out = {}
+        if manifest.exists():
+            for line in open(manifest, encoding="utf-8"):
+                r = json.loads(line)
+                if r.get("file") and r.get("series"):
+                    out[to_data_rel(str(manifest.parent / r["file"]))] = r["series"]
+        _series[key] = out
+    return _series[key]
+
+
+def group_of(rec: dict) -> tuple[str, str]:
+    stem = Path(rec["pdf"]).stem
+    if rec["source"] == "gastat":
+        series = gastat_series(MANIFEST).get(to_data_rel(rec["pdf"]))
+        if series:
+            return "gastat:s_" + hashlib.sha1(series.encode("utf-8")).hexdigest()[:10], series
+        return f"gastat:{stem}", stem
+    if rec["source"] == "ummalqura":
+        return f"ummalqura:{stem}", f"issue {stem}"
+    return f"{rec['source']}:{stem}", stem
+
+
+def dhash(img) -> str:
+    g = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (9, 8), interpolation=cv2.INTER_AREA)
+    bits = (g[:, 1:] > g[:, :-1]).flatten()
+    return f"{int(''.join('1' if b else '0' for b in bits), 2):016x}"
+
+
+def languages(g: dict) -> list[str] | None:
+    words = " ".join([str(g.get("caption") or "")] + [" ".join(r3_format.cell_lines(c)) for c in g["cells"]]).split()
+    latin = sum(1 for w in words if LATIN.search(w))
+    arabic = sum(1 for w in words if ARABIC.search(w))
+    if latin >= 3 and latin >= 0.1 * (latin + arabic):
+        return ["ar", "en"]
+    return None
+
+
+def source_text(rec: dict, k: int, page_image: str) -> str:
+    src = rec.get("src") or {}
+    name = rec["source"] + (f" ({src['source_name']})" if src.get("source_name") else "")
+    parts = [name, f"PDF {Path(rec['pdf']).name}", f"page {rec['page']}", f"table {k + 1} on the page",
+             f"page image {page_image}"]
+    if src.get("page_url"):
+        parts.append(f"page URL {src['page_url']}")
+    return "; ".join(parts)
+
+
+def why_out(t: sqlite3.Row, final: dict | None, people: dict) -> str | None:
+    if t["status"] == "auto_ok":
+        return "accepted by a rule"
+    if t["status"] in ("skipped", "not_table"):
+        return "skipped or not a table"
+    if t["status"] != "reviewed" or not final:
+        return f"not finished (status {t['status']})"
+    by = str(final.get("by") or "")
+    if by.startswith("claude") or by.startswith("auto:"):
+        return "accepted by a rule or a model"
+    if by not in people:
+        return f"saved by a name not in the people file ({by or 'none'})"
+    return None
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--batches", nargs="+", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--people", default=str(R3 / "people.yaml"))
+    ap.add_argument("--dry-run-allow-unchecked", action="store_true")
+    a = ap.parse_args()
+    people = {str(k): str(v) for k, v in (yaml.safe_load(open(a.people)) or {}).items()}
+    out = Path(a.out)
+    if out.exists() and any(out.iterdir()) and not (out / "r3_tables.jsonl").exists():
+        raise SystemExit(f"{out} is not empty and holds no earlier R3 export")
+    for d in ("images", "pages"):
+        (out / d).mkdir(parents=True, exist_ok=True)
+    rows, hashes, left, seen = [], [], Counter(), Counter()
+    left_ids: dict[str, list[str]] = {}
+    for batch in a.batches:
+        path = DATA / "tables" / batch / "tables.db"
+        if not path.exists():
+            raise SystemExit(f"no tables.db for {batch}: {path}")
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        for t in db.execute("SELECT * FROM tables ORDER BY id"):
+            seen[batch] += 1
+            final = json.loads(t["final"]) if t["final"] else None
+            reason = why_out(t, final, people)
+            p = db.execute("SELECT * FROM pages WHERE id=?", (t["page"],)).fetchone()
+            rec = json.loads(p["rec"])
+            if reason is None:
+                if rec["source"] not in LICENCE:
+                    raise SystemExit(f"{t['id']}: no licence known for source {rec['source']!r}")
+                group, group_name = group_of(rec)
+                split = split_of(group)
+                labeller = people[str(final["by"])]
+                checker_name = final.get("checked_by")
+                checked_by = people.get(str(checker_name)) if checker_name else None
+                if checker_name and checked_by is None:
+                    reason = f"second checker not in the people file ({checker_name})"
+                elif checked_by is not None and checked_by == labeller:
+                    reason = "labeller and checker are the same person"
+                elif split == "eval" and checked_by is None and not a.dry_run_allow_unchecked:
+                    reason = "eval, waiting for the second check"
+            if reason:
+                left[reason] += 1
+                left_ids.setdefault(reason, []).append(t["id"])
+                continue
+            rid = "R3_" + t["id"]
+            img = cv2.imread(str(local(p["image"])))
+            if img is None:
+                raise SystemExit(f"{t['id']}: cannot read the page image {p['image']}")
+            x0, y0, x1, y1 = json.loads(t["box"])
+            crop = img[y0:y1, x0:x1]
+            if t["rotation"] in ROT:
+                crop = cv2.rotate(crop, ROT[t["rotation"]])
+            ip = out / "images" / f"{rid}.png"
+            cv2.imwrite(str(ip), crop)
+            hashes.append({"id": rid, "sha256": hashlib.sha256(ip.read_bytes()).hexdigest(), "dhash": dhash(crop)})
+            page_image = f"pages/{t['page']}.png"
+            if not (out / page_image).exists():
+                shutil.copyfile(local(p["image"]), out / page_image)
+            meta = r3_format.table_meta(final)
+            row = {"id": rid, "image": f"images/{rid}.png", "text": r3_format.to_html(final), "language": "ar"}
+            langs = languages(final)
+            if langs:
+                row["languages"] = langs
+            row.update({
+                "source": source_text(rec, t["k"], page_image), "licence": LICENCE[rec["source"]],
+                "labeller": labeller, "checked_by": checked_by, "label_method": "model+person",
+                "group": group, "group_name": group_name, "split": split,
+                "capture": "scan" if rec.get("scan") else "digital",
+                "doc_type": "table_crop",
+                "tables": [{k: meta[k] for k in ("dir", "row_header", "totals_row")}],
+                "page_image": page_image, "table_box_in_page": [x0, y0, x1, y1],
+                "source_doc_type": DOC_TYPE[rec["source"]], "has_spans": meta["has_spans"],
+                "header_rows": meta["header_rows"], "mirror_layout": bool(final.get("mirror"))})
+            rows.append(row)
+        db.close()
+    keep = {f"{r['id']}.png" for r in rows} | {Path(r["page_image"]).name for r in rows}
+    for d in ("images", "pages"):
+        for f in (out / d).iterdir():
+            if f.name not in keep:
+                f.unlink()
+    with open(out / "r3_tables.jsonl", "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    with open(out / "hashes.jsonl", "w", encoding="utf-8") as f:
+        for h in hashes:
+            f.write(json.dumps(h) + "\n")
+    rep = [REHEARSAL, ""] if a.dry_run_allow_unchecked else []
+    by_split = Counter(r["split"] for r in rows)
+    rep += [f"# R3 export: {', '.join(a.batches)}", "",
+            f"Tables in the databases: {sum(seen.values())} ({', '.join(f'{b} {n}' for b, n in seen.items())})",
+            f"Exported: {len(rows)} (train {by_split['train']}, eval {by_split['eval']}; "
+            f"eval without a second check {sum(1 for r in rows if r['split'] == 'eval' and not r['checked_by'])})",
+            f"Left out: {sum(left.values())}", "", "| Left out because | Tables |", "|---|---|"]
+    rep += [f"| {k} | {v} |" for k, v in left.most_common()]
+    rep += ["", f"People file: {a.people}", f"Split registry: {SPLITS}", ""]
+    for k, ids in left_ids.items():
+        if k.startswith(("eval", "saved by", "second checker", "labeller")):
+            rep += [f"## {k}", ""] + [f"- {i}" for i in ids] + [""]
+    (out / "export_report.md").write_text("\n".join(rep) + "\n")
+    print("\n".join(rep))
+
+
+if __name__ == "__main__":
+    main()

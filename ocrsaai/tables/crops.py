@@ -8,7 +8,10 @@ of the table size, at least crops.margin_min_px) so edge cells are not cut. Crop
 crops.max_side px on the long side;
 the full-resolution box is stored so labels map back to the original page.
 On born-digital pages the direction of the PDF glyphs inside each box is stored as source "pdf_orient"; tsr.py
-trusts it over the orientation model (which turned 34 upright Arabic tables of batch 1 upside down).
+trusts it over the orientation model (which turned 29 tables of batch 1 by 180 degrees; the 24 born-digital ones are upright by their glyphs).
+R3 page rows (r3_pick.py) may carry image (absolute path of the page image, used instead of the mining image)
+and table_inventory {"<k>": {...}}, stored per table as source "inventory" (the review page pre-fills its styling
+boxes and the mirror box from it).
 """
 from __future__ import annotations
 
@@ -59,7 +62,7 @@ def main() -> None:
     (bd / "crops").mkdir(exist_ok=True)
     n = 0
     for pg in read_jsonl(bd / "pages.jsonl"):
-        img_p = SOURCES[pg["source"]] / "images" / f"{pg['id']}.png"
+        img_p = local(pg["image"]) if pg.get("image") else SOURCES[pg["source"]] / "images" / f"{pg['id']}.png"
         img = cv2.imread(str(img_p))
         if img is None:
             db.add_page(pg, status="failed", error=f"page image missing: {img_p.name}")
@@ -85,6 +88,9 @@ def main() -> None:
             cv2.imwrite(str(out), crop)
             db.add_table(tid, pg["id"], k, [x0, y0, x1, y1], str(out), s)
             boxes_img.append((tid, [x0, y0, x1, y1]))
+            inv = (pg.get("table_inventory") or {}).get(str(k))
+            if inv:
+                db.put(tid, "inventory", True, inv)
             n += 1
         if not pg.get("scan"):
             for (tid, _), lab in zip(boxes_img, pdf_orientation(str(local(pg["pdf"])), pg["page"],
