@@ -88,6 +88,84 @@ def test_gemini_r3_bands_join_body_rows_and_keep_lines(data):
     assert "Write no caption" in caller.prompts[1] and "all as <td>" not in caller.prompts[1]
 
 
+def banded_table(data, n_rows=40, n_cols=5):
+    db = DB(data / "t.db")
+    t = {"id": "x_t0", "crop": str(png(data / "crop.png", h=400)), "box": "[0, 0, 200, 400]", "scale": 1.0,
+         "rotation": 0}
+    db.put("x_t0", "tsr", True, {"grid": plain_grid(n_rows, n_cols)})
+    return db, t
+
+
+def test_gemini_bands_use_the_token_cap_for_their_share(data):
+    db, t = banded_table(data)
+    band2 = R3_ANSWER.replace("2021", "2023").replace("2022", "2024")
+    caller = FakeCaller([R3_ANSWER, band2], **R3_CAP)
+    asyncio.run(gemini.read_banded(caller, db, t, "r3", 20))
+    bands = db.get("x_t0", "gemini")["data"]["bands"]
+    assert len(bands) == 2 and db.get("x_t0", "gemini")["ok"]
+    want = [int(max(2000, 200 * (b - a) / 400 * 40 + 1000)) for a, b in bands]
+    assert caller.caps == want and all(c < 16000 for c in caller.caps)
+    db, t = banded_table(data)
+    caller = FakeCaller([R3_ANSWER, band2])
+    asyncio.run(gemini.read_banded(caller, db, t, "r3", 20))
+    assert caller.caps == [16000, 16000]
+
+
+def test_gemini_char_loop_in_a_band_is_stored_with_its_band(data):
+    db, t = banded_table(data)
+    caller = FakeCaller([{**GOOD_TATWEEL, "usd": 0.03}, LOOP], **R3_CAP)
+    asyncio.run(gemini.read_banded(caller, db, t, "r3", 20))
+    r = db.get("x_t0", "gemini")
+    assert not r["ok"] and r["error"] == "char_loop" and r["data"]["band"] == 2 and r["data"]["char"] == "ـ"
+    assert r["data"]["prompt"] == "r3" and r["data"]["banded"] and len(r["data"]["raw"]) == 4000
+    assert r["usd"] == pytest.approx(0.23) and len(caller.prompts) == 2
+    db, t = banded_table(data)
+    caller = FakeCaller([LOOP], **R3_CAP)
+    asyncio.run(gemini.read_banded(caller, db, t, "r3", 20))
+    r = db.get("x_t0", "gemini")
+    assert r["error"] == "char_loop" and r["data"]["band"] == 1 and len(caller.prompts) == 1
+    db, t = banded_table(data)
+    caller = FakeCaller([GOOD_TATWEEL, LOOP])
+    asyncio.run(gemini.read_banded(caller, db, t, "r3", 20))
+    r = db.get("x_t0", "gemini")
+    assert r["error"] == "band 2: no_table" and "band" not in r["data"]
+
+
+def test_gemini_run_does_not_call_again_after_a_band_char_loop(data, monkeypatch):
+    db = DB(common.batch_dir("bl") / "tables.db")
+    db.add_table("A", "P", 0, [0, 0, 200, 120], str(png(data / "A.png")), 1.0)
+    db.put("A", "pdfgrid", True, plain_grid(40, 3))
+    db.put("A", "gemini", False, {"raw": "x", "prompt": "r3", "banded": True, "band": 2, "char": "ـ", "run": 900},
+           error="char_loop", usd=0.1)
+    cfg = common.load_cfg("bl", save=False)
+    cfg["gemini"].update(prompt_version="r3", reuse_prompt_versions=[], **R3_CAP)
+    fake = FakeCaller([])
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    monkeypatch.setattr(gemini, "Caller", lambda client, sem, budget, g: fake)
+    asyncio.run(gemini.run("bl", cfg, [], 0))
+    assert fake.prompts == [] and db.get("A", "gemini")["data"]["band"] == 2
+
+
+def test_report_names_new_how_values_and_flags(data):
+    from ocrsaai.tables import report
+    db = DB(common.batch_dir("br") / "tables.db")
+    db.add_page({"id": "P", "source": "gastat", "pdf": "x.pdf", "page": 1}, "new", image="p.png", size=[30, 20])
+    db.add_table("P_t0", "P", 0, [0, 0, 30, 20], "c.png", 1.0)
+    g = {"cells": [cell(0, 0, "1", how="rule: nuqta matches the PDF row"), cell(0, 1, "2", how="gemini+pdf row")]}
+    flags = [{"kind": "structure", "note": "columns: label rows 5-13 are written in mirrored column order"},
+             {"kind": "structure", "note": "rows: the PDF text has 1 number row that the label does not have"},
+             {"r": 0, "c": 1, "kind": "form", "note": "PDF prints 2", "choice": "2"}]
+    db.put("P_t0", "decided", True, {"grid": g, "flags": flags,
+                                      "pdf_rows": {"ran": False, "reason": "text layer is glyph codes (cid)"}})
+    db.set_table("P_t0", status="needs_review", flags=flags)
+    text = report.build("br")
+    assert "vote or rule overturned: Nuqta matches the PDF number in its row (not shown as confirmed)" in text
+    assert "blue: digits match the PDF in their row, printed form differs (PDF form offered)" in text
+    assert "| label rows in mirrored column order (PDF row check) | 1 |" in text
+    assert "| rows missing, extra or out of line against the PDF text (PDF row check) | 1 |" in text
+    assert "| text layer is glyph codes (cid) | 1 |" in text
+
+
 def plain_grid(n_rows, n_cols):
     return {"dir": None, "cells": [cell(r, c) for r in range(n_rows) for c in range(n_cols)], "n_rows": n_rows,
             "n_cols": n_cols, "problems": []}
@@ -430,6 +508,54 @@ def test_r3_pick_small_inventory(pool):
     assert "Kind ltr_years is 1 tables short and no other kind could take its places." in rep
     rows = {r["id"] for r in r3_pick.pick("rp", pick_cfg(skip_pages=["gastat__b_p0001"]))}
     assert rows == {"gastat__a_p0001", "ummalqura__v_p0001"}
+
+
+def test_r3_pick_kind_options_and_cell_caps(pool):
+    rows = r3_pick.pick("rp", pick_cfg(kinds=[["scan", "ummalqura", 4, "scan"]]))
+    assert [r["id"] for r in rows] == ["ummalqura__v_p0001"]
+    rows = r3_pick.pick("rp", pick_cfg(kinds=[["scan", "ummalqura", 5, "scan", {"max_tables_per_page": 4}]]))
+    assert {r["id"]: r["n_tables"] for r in rows} == {"ummalqura__u_p0001": 4, "ummalqura__v_p0001": 1}
+    rows = r3_pick.pick("rp", pick_cfg(kinds=[["scan", "ummalqura", 5, "scan", {"max_tables_per_page": 4,
+                                                                               "max_cells": 200}]]))
+    assert [r["id"] for r in rows] == ["ummalqura__u_p0001"]
+    rows = r3_pick.pick("rp", pick_cfg(kinds=[["ltr_years", "gastat", 2, "ltr_years"]], max_cells=19))
+    assert rows == []
+    rows = r3_pick.pick("rp", pick_cfg(kinds=[["ltr_years", "gastat", 2, "ltr_years", {"max_cells": None}]],
+                                       max_cells=19))
+    assert [r["id"] for r in rows] == ["gastat__a_p0001"]
+    rep = (common.batch_dir("rp") / "pick_report.md").read_text()
+    assert "Cells per table (inventory rows x columns): all tables on the pages median 20, 90th percentile 20, max 20, " \
+           "total 20 (0 without a known size)" in rep
+    with pytest.raises(SystemExit):
+        r3_pick.pick("rp", pick_cfg(kinds=[["scan", "ummalqura", 1, "scan", {"max_pages": 3}]]))
+
+
+def test_r3_pick_cells_and_preference():
+    r = inv_row("gastat", "a", 1, 0, [0, 0, 1, 1])
+    assert r3_pick.cells(r) == 20 and r3_pick.cells({**r, "n_body_lines": 30}) == 124
+    assert r3_pick.cells({**r, "grid": None}) is None
+    kc = {"prefer_cells": [20, 150]}
+    assert r3_pick.preferred([r], [0], kc) and not r3_pick.preferred([{**r, "n_body_lines": 40}], [0], kc)
+    assert r3_pick.preferred([{**r, "n_body_lines": 40}], [1], kc) and r3_pick.preferred([r], [0], {"prefer_cells": None})
+
+
+def test_r3_pick_new_filters_and_serial_sources():
+    serial = {"dir_guess": "ltr", "dir_evidence": ["index column (numbers or codes going up) on the left -> ltr"]}
+    assert r3_pick.hint({**serial, "source": "gastat"})[0] == "ltr"
+    h = r3_pick.hint({**serial, "source": "gastat"}, ["ummalqura"])
+    assert h[0] == "unsure" and h[2] is None and "not used for this source" in h[1][0]
+    assert r3_pick.hint({**serial, "source": "ummalqura"}, ["ummalqura"])[0] == "ltr"
+    years = {"dir_guess": "ltr", "dir_evidence": ["year column on the left -> ltr"], "source": "gastat"}
+    assert r3_pick.hint(years, ["ummalqura"])[0] == "ltr"
+    rtl = ("rtl", [], None)
+    f = r3_pick.FILTERS
+    assert f["rtl_totals"]({"totals_row": True}, rtl) and not f["rtl_totals"]({"totals_row": None}, rtl)
+    assert not f["rtl_totals"]({"totals_row": True}, ("unsure", [], None))
+    plain = {"stub_right": True, "stub_left": False, "has_spans": False, "multi_header": False}
+    assert f["rtl_rowheader_plain"](plain, rtl)
+    assert not f["rtl_rowheader_plain"]({**plain, "stub_left": True}, rtl)
+    assert not f["rtl_rowheader_plain"]({**plain, "multi_header": True}, rtl)
+    assert not f["rtl_rowheader_plain"]({**plain, "stub_right": None}, rtl)
 
 
 def test_r3_pick_hint_rules():

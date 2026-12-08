@@ -60,5 +60,7 @@ case "$STEP" in
   export) if [[ " $* " == *" --batches "* ]]; then "${UV[@]}" python -m ocrsaai.tables.r3_export "$@"
           else "${UV[@]}" python -m ocrsaai.tables.r3_export --batches "$B" "$@"; fi ;;
   check)  "${UV[@]}" python -m ocrsaai.tables.r3_check "$@" ;;
+  photopack) "${UV[@]}" --with pillow python -m ocrsaai.tables.r3_photos pack "$B" "$@" ;;
+  photos) "${UV[@]}" --with pillow python -m ocrsaai.tables.r3_photos intake "$B" "$@" ;;
   *) echo "unknown step $STEP" >&2; exit 1 ;;
 esac

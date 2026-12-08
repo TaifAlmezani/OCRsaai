@@ -8,8 +8,9 @@ only on train rows); id starts with "R3_" and is unique; the image file exists i
 is exactly one table that r3_format.from_html reads with no problem (dir rtl or ltr, only the allowed tags and
 attributes, every row the same width after spans, no overlapping cells); tables has one entry, its dir equals
 the HTML's, row_header and totals_row are true or false; labeller differs from checked_by; split is train or
-eval; label_method and capture are values the request lists; languages, when present, is a list; any "<img" is a
-figure tag of the pattern in 1.1. Over all rows: no group on both sides of the split, no two rows with the same
+eval; label_method and capture are values the request lists; languages, when present, is a list; conditions, when
+present, is a list of strings, and it is required (may be empty) on a phone_photo row; any "<img" is a figure tag
+of the pattern in 1.1. Over all rows: no group on both sides of the split, no two rows with the same
 image bytes. Near-duplicate images (dHash within 4 bits) are listed as warnings only.
 
 The quota part counts the rows against R3 (b) and (d): total, left to right, eval with a second checker, spans or
@@ -110,6 +111,11 @@ def check_row(r: dict, root: Path) -> tuple[list[str], dict | None]:
         bad.append(f"capture {r['capture']!r} is not one the request lists")
     if "languages" in r and not (isinstance(r["languages"], list) and all(isinstance(x, str) for x in r["languages"])):
         bad.append("languages is not a list of codes")
+    cond = r.get("conditions")
+    if "conditions" in r and not (isinstance(cond, list) and all(isinstance(x, str) for x in cond)):
+        bad.append("conditions is not a list of strings")
+    elif r.get("capture") == "phone_photo" and "conditions" not in r:
+        bad.append("conditions is missing on a phone_photo row")
     return bad, g
 
 

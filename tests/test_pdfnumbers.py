@@ -1,5 +1,6 @@
 """Row check of number cells against the PDF text layer (pdfnumbers.py) on hand-made rows, and its use in decide
-with the setting decide.pdf_number_rows on and off."""
+with the setting decide.pdf_number_rows on and off: one-source cells, disputed cells overturned by the PDF row,
+row layout flags (mirrored, missing, extra, mixed rows) and glyph-code text layers."""
 import json
 
 import pytest
@@ -192,17 +193,24 @@ def data(tmp_path, monkeypatch):
     return tmp_path
 
 
-def decide_with(data, monkeypatch, gemini_rows, printed, on, readings=None):
+def decide_with(data, monkeypatch, gemini_rows, printed, on, readings=None, readings_b=None, why="",
+                pdf_grid=None, box_agrees=False, support=None):
     db = DB(common.batch_dir("bp") / "tables.db")
     g = grid(gemini_rows)
     for c in g["cells"]:
         c["gemini"] = c["text"]
-    g.update(box_agrees=False, problems=[])
-    db.put("P_t0", "structure", True, {"grid": g, "support": ["gemini"], "dir": "ltr", "flags": []})
+    g.update(box_agrees=box_agrees, problems=[])
+    support = support or (["pdfgrid", "gemini"] if pdf_grid else ["gemini"])
+    db.put("P_t0", "structure", True, {"grid": g, "support": support, "dir": "ltr", "flags": []})
+    if pdf_grid:
+        db.put("P_t0", "pdfgrid", True, pdf_grid)
     db.put("P_t0", "cellsA", True, readings or {})
-    db.put("P_t0", "cellsB", True, readings or {})
+    db.put("P_t0", "cellsB", True, readings if readings_b is None else readings_b)
     toks = pdf(printed)
-    monkeypatch.setattr(decide.pdfnumbers, "check_table", lambda db, t, g: pdfnumbers.check(g, toks, (0, 0), 1.0))
+    monkeypatch.setattr(decide.pdfnumbers, "text_layer", lambda db, t: (None, why) if why else (toks, ""))
+    monkeypatch.setattr(decide.pdfnumbers, "check_table",
+                        lambda db, t, g, layer=None: {"ran": False, "reason": layer[1], "cells": {}, "counts": {}}
+                        if layer[1] else pdfnumbers.check(g, layer[0], (0, 0), 1.0))
     vcfg = yaml.safe_load(open(common.REPO / "config.yaml"))["vote"]
     dcfg = {"local_only_confirm": True, "disagreement": "pdf_then_gemini",
             "accept": {"all_agree": False, "gemini_only_clean": False, "rule_settled": False}}
@@ -244,10 +252,173 @@ def test_decide_on_settles_flags_and_offers_the_pdf_form(data, monkeypatch):
     assert d["accept"] is None and not d["clean"]
 
 
-def test_decide_on_keeps_cells_settled_by_two_sources(data, monkeypatch):
+def test_decide_on_keeps_cells_settled_by_two_sources_and_flags_them_red(data, monkeypatch):
     rows = [r[:] for r in BODY]
     rows[2][1] = "1,800"
     d = decide_with(data, monkeypatch, rows, PRINTED, True, readings={"2,1": "1,800"})
     c = next(c for c in d["grid"]["cells"] if (c["r"], c["c"]) == (2, 1))
-    assert c["how"] == "vote" and c["pdf_row"]["verdict"] == "differs" and c["pdf_row"]["pdf"] == "1,300"
-    assert not [f for f in d["flags"] if f.get("kind") == "digits"]
+    assert c["how"] == "vote" and c["text"] == "1,800"
+    assert c["pdf_row"]["verdict"] == "differs" and c["pdf_row"]["pdf"] == "1,300"
+    assert [f for f in d["flags"] if f.get("kind") == "digits"] == [
+        {"r": 2, "c": 1, "kind": "digits", "note": "PDF digits in this row: 1,300", "choice": "1,300"}]
+
+
+def cell_of(d, r, c):
+    return next(x for x in d["grid"]["cells"] if (x["r"], x["c"]) == (r, c))
+
+
+FREE = {"support": ["gemini", "tsr"], "box_agrees": True}
+
+
+def test_vote_against_the_pdf_row_is_overturned_by_the_reading_that_matches(data, monkeypatch):
+    rows = [r[:] for r in BODY]
+    rows[2][1] = "1,300"
+    d = decide_with(data, monkeypatch, rows, PRINTED, False, readings={"2,1": "1,800"}, **FREE)
+    assert cell_of(d, 2, 1)["text"] == "1,800" and cell_of(d, 2, 1)["how"] == "vote"
+    d = decide_with(data, monkeypatch, rows, PRINTED, True, readings={"2,1": "1,800"}, **FREE)
+    c = cell_of(d, 2, 1)
+    assert c["text"] == "1,300" and c["how"] == "rule: gemini matches the PDF row"
+    assert c["pdf_row"]["verdict"] == "match" and c["pdf_row"]["replaced"] == "1,800"
+    assert {"r": 2, "c": 1, "kind": "rule", "note": "rule: gemini matches the PDF row"} in d["flags"]
+    assert not [f for f in d["flags"] if f["kind"] == "digits"]
+    assert d["pdf_rows"]["disputed"] == {"reading matches the PDF row": 1}
+
+
+def test_vote_against_the_pdf_row_with_no_matching_reading_is_red(data, monkeypatch):
+    rows = [r[:] for r in BODY]
+    rows[2][1] = "1,900"
+    d = decide_with(data, monkeypatch, rows, PRINTED, True, readings={"2,1": "1,800"}, **FREE)
+    c = cell_of(d, 2, 1)
+    assert c["text"] == "1,800" and c["how"] == "vote"
+    assert {"r": 2, "c": 1, "kind": "digits", "note": "PDF digits in this row: 1,300", "choice": "1,300"} in d["flags"]
+    assert d["pdf_rows"]["disputed"] == {"no reading matches the PDF row": 1}
+
+
+def test_reading_with_the_pdf_digits_but_another_form_does_not_win(data, monkeypatch):
+    rows = [r[:] for r in BODY]
+    rows[2][1] = "1.300"
+    d = decide_with(data, monkeypatch, rows, PRINTED, True, readings={"2,1": "1,800"}, **FREE)
+    c = cell_of(d, 2, 1)
+    assert c["text"] == "1,800" and c["how"] == "vote"
+    assert [f["choice"] for f in d["flags"] if f["kind"] == "digits"] == ["1,300"]
+
+
+def test_disputed_cell_settled_by_the_rule_is_overturned_by_a_local_reading(data, monkeypatch):
+    rows = [r[:] for r in BODY]
+    rows[2][1] = "1,900"
+    d = decide_with(data, monkeypatch, rows, PRINTED, True, readings={"2,1": "1,800"}, readings_b={"2,1": "1,300"},
+                    **FREE)
+    c = cell_of(d, 2, 1)
+    assert c["text"] == "1,300" and c["how"] == "rule: ain matches the PDF row"
+    assert c["readings"] == {"gemini": "1,900", "nuqta": "1,800", "ain": "1,300"}
+    d = decide_with(data, monkeypatch, rows, PRINTED, False, readings={"2,1": "1,800"}, readings_b={"2,1": "1,300"},
+                    **FREE)
+    assert cell_of(d, 2, 1)["how"] == "rule: Gemini (no reading matches the PDF)"
+
+
+def test_glyph_code_text_layer_drops_the_grid_digits(data, monkeypatch):
+    pg = {"cells": [{"r": r, "c": c, "digits": ["20"]} for r in range(5) for c in range(3)], "n_rows": 5, "n_cols": 3}
+    rows = [r[:] for r in BODY]
+    on = decide_with(data, monkeypatch, rows, PRINTED, True, why=pdfnumbers.GLYPHS, pdf_grid=pg)
+    assert not [f for f in on["flags"] if f["kind"] == "digits"]
+    assert on["pdf_rows"]["reason"] == pdfnumbers.GLYPHS and not on["pdf_rows"]["ran"]
+    other = decide_with(data, monkeypatch, rows, PRINTED, True, why="scan", pdf_grid=pg)
+    assert len([f for f in other["flags"] if f["kind"] == "digits"]) == 12
+    off = decide_with(data, monkeypatch, rows, PRINTED, False, pdf_grid=pg)
+    assert len([f for f in off["flags"] if f["kind"] == "digits"]) == 12
+    pg["cells"] = [{**c, "digits": [pdfnumbers.key_of(rows[c["r"]][c["c"]])]} for c in pg["cells"]]
+    assert {cell_of(decide_with(data, monkeypatch, rows, PRINTED, False, pdf_grid=pg), 1, 1)["how"]} == {"gemini+pdf"}
+    assert cell_of(decide_with(data, monkeypatch, rows, PRINTED, True, why=pdfnumbers.GLYPHS, pdf_grid=pg),
+                   1, 1)["how"] == "gemini only"
+
+
+def test_glyph_codes_rule():
+    cid = [{"text": "(cid:20)"}] * 4 + [{"text": "a"}] * 6
+    words = [{"text": "(cid:20)(cid:21)"}, {"text": "abc"}]
+    assert pdfnumbers.glyph_codes(cid, words)
+    assert not pdfnumbers.glyph_codes(cid, words + [{"text": "12"}])
+    assert not pdfnumbers.glyph_codes([{"text": "(cid:20)"}] * 3 + [{"text": "a"}] * 7, words)
+    assert not pdfnumbers.glyph_codes([], [])
+
+
+WIDE = [["Item", "A", "B", "C"]] + [[f"x{i}", f"{i}1", f"{i}2", f"{i}3"] for i in range(1, 9)]
+WIDE_PRINTED = [r[1:] for r in WIDE[1:]]
+
+
+def layout(rows, printed, x0=200):
+    return pdfnumbers.check(grid(rows), pdf(printed, x0=x0))["layout"]
+
+
+def test_layout_clean_table_has_no_row_flags():
+    assert layout(WIDE, WIDE_PRINTED) == {"mirrored": [], "missing": [], "extra": [], "mixed": []}
+
+
+def test_layout_mirrored_rows():
+    rows = [r[:] for r in WIDE]
+    for i in (4, 5, 6):
+        rows[i] = [rows[i][0]] + rows[i][1:][::-1]
+    assert layout(rows, WIDE_PRINTED)["mirrored"] == [5, 6, 7]
+    rows = [r[:] for r in WIDE]
+    rows[4] = [rows[4][0]] + rows[4][1:][::-1]
+    assert layout(rows, WIDE_PRINTED)["mirrored"] == [5]
+    rows[6][2] = "99"
+    rows[7][2] = "98"
+    assert layout(rows, WIDE_PRINTED)["mirrored"] == []
+
+
+def test_layout_rows_that_read_the_same_backwards_are_not_mirrored():
+    rows = [r[:] for r in WIDE]
+    printed = [r[:] for r in WIDE_PRINTED]
+    for i in (4, 5):
+        rows[i] = [rows[i][0], "7", rows[i][2], "8"]
+        printed[i - 1] = ["8", rows[i][2], "7"]
+    lay = layout(rows, printed)
+    assert lay["mirrored"] == [5, 6]
+    for i in (4, 5):
+        rows[i] = [rows[i][0], "7", rows[i][2], "7"]
+        printed[i - 1] = ["7", rows[i][2], "7"]
+    assert layout(rows, printed)["mirrored"] == []
+
+
+def test_layout_missing_pdf_rows_are_placed_after_their_label_row():
+    rows = WIDE[:4] + WIDE[6:]
+    lay = layout(rows, WIDE_PRINTED)
+    assert lay["missing"] == [{"after": 4, "rows": ["41 42 43", "51 52 53"]}] and not lay["extra"]
+
+
+def test_layout_bilingual_heading_numbers_are_not_missing_rows():
+    printed = WIDE_PRINTED[:3] + [["10", None, "١٠"]] + WIDE_PRINTED[3:]
+    assert layout(WIDE, printed)["missing"] == []
+
+
+def test_layout_extra_and_mixed_label_rows():
+    rows = WIDE[:4] + [["new", "71", "72", "73"], ["new2", "81", "82", "83"]] + WIDE[4:]
+    printed = WIDE_PRINTED
+    lay = layout(rows, printed)
+    assert lay["extra"] == [5, 6] and not lay["missing"]
+    rows = [r[:] for r in WIDE]
+    rows[4] = ["x4", "91", "92"]
+    lay = layout(rows, WIDE_PRINTED)
+    assert lay["mixed"] == [{"after": 4, "label_rows": [5], "rows": ["41 42 43"]}]
+
+
+def test_layout_gap_with_an_unchecked_cell_is_left_out():
+    rows = WIDE[:4] + [["x", "48 31", "", ""]] + WIDE[6:]
+    assert layout(rows, WIDE_PRINTED)["missing"] == []
+
+
+def test_layout_flags_in_decide(data, monkeypatch):
+    rows = [r[:] for r in WIDE]
+    for i in (4, 5, 6):
+        rows[i] = [rows[i][0]] + rows[i][1:][::-1]
+    rows = rows[:2] + rows[3:]
+    d = decide_with(data, monkeypatch, rows, [r[:] for r in WIDE_PRINTED], True)
+    notes = [f["note"] for f in d["flags"] if f["kind"] == "structure"]
+    assert notes == ["columns: label rows 4-6 are written in mirrored column order (the PDF row has the same "
+                     "numbers right to left)",
+                     "rows: the PDF text has 1 number row that the label does not have, after label row 2 (21 22 23)"]
+    assert decide.layout_flags({"extra": [3, 4, 5, 9], "mixed": [{"after": 2, "label_rows": [3], "rows": ["1 2"]}]}) == [
+        {"kind": "structure", "note": "rows: label rows 3-5, 9 have numbers but no PDF row"},
+        {"kind": "structure", "note": "rows: label row 3 and the 1 PDF number row after label row 2 do not line up"}]
+    off = decide_with(data, monkeypatch, rows, [r[:] for r in WIDE_PRINTED], False)
+    assert not [f for f in off["flags"] if f["kind"] == "structure"]

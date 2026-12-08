@@ -23,6 +23,21 @@ Gemini) is then settled by it: "match" -> how "gemini+pdf row" (and the PDF toke
 the text stays Gemini's (no reading matches the PDF); "unmatched" -> no change. Cells settled with two sources keep
 their result. The table result keeps the check's counts as "pdf_rows", and the gemini_only note counts only the
 cells still read by Gemini alone, split into numbers, text and empty cells.
+Also only with decide.pdf_number_rows (R3 batches):
+- A cell settled by "vote" or by a rule ("rule: ...") whose row verdict is "differs": when one of its readings
+  (Gemini, Nuqta, AIN, in that order) equals the PDF token in digits and printed form (the row check's own test,
+  digit script not compared), that reading becomes the text, how "rule: <reader> matches the PDF row", with a
+  "rule" flag; its pdf_row verdict becomes "match" and keeps the replaced text as "replaced". Otherwise the text
+  stays and the cell gets the red "digits" flag with the PDF form as choice (unless the grid check flagged it).
+  This is T's rule for disputed cells (the reading that matches the PDF wins, else Gemini) applied to the row
+  check. The review page does not count such a cell as confirmed (only "... matches the PDF digits" rules are).
+- Table flags (kind "structure", shown in the review page banner) from the row check's row layout
+  (pdfnumbers.py): label rows written in mirrored column order, PDF number rows the label does not have, label
+  number rows with no PDF row, and gaps where both do not line up. Only flags; nothing is changed.
+- A table whose text layer is glyph codes (pdfnumbers.GLYPHS; the row check then does not run, with that reason)
+  gets no PDF digits from the grid either: those digits are glyph numbers, so no red "digits" flag, no
+  "gemini+pdf" cell and no "matches the PDF digits" rule comes from them (pilot r3p1: 11 false red flags on one
+  table).
 """
 from __future__ import annotations
 
@@ -117,6 +132,10 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
     s = db.get(t["id"], "structure")["data"]
     g = json.loads(json.dumps(s["grid"]))
     pdf = pdf_digits(db, t["id"])
+    layer = pdfnumbers.text_layer(db, t) if dcfg.get("pdf_number_rows") else None
+    if layer and layer[1] == pdfnumbers.GLYPHS:
+        pdf = {}
+    gem_lines = {}
     sup = "pdfgrid" in (s.get("support") or [])
     ra = (db.get(t["id"], "cellsA") or {}).get("data") or {}
     rb = (db.get(t["id"], "cellsB") or {}).get("data") or {}
@@ -160,10 +179,10 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
                 flags.append({"r": c["r"], "c": c["c"], "kind": "digits",
                               "note": f"PDF digits under this cell: {d or 'none'}"})
         if "lines" in c and c["text"] != gm:
-            del c["lines"]
+            gem_lines[(c["r"], c["c"])] = c.pop("lines")
         if RISKY.search(c["text"] or ""):
             c["risky"] = True
-    rows = pdf_number_rows(db, t, g, flags) if dcfg.get("pdf_number_rows") else None
+    rows = pdf_number_rows(db, t, g, flags, layer, gem_lines) if dcfg.get("pdf_number_rows") else None
     only = [c for c in g["cells"] if c.get("how") == "gemini only"]
     if only and rows is None:
         flags.append({"kind": "gemini_only",
@@ -195,15 +214,84 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
     return out
 
 
-def pdf_number_rows(db: DB, t, g: dict, flags: list) -> dict:
+def matching_reading(c: dict, v: dict) -> str | None:
+    """The first reader whose reading equals the PDF token of a "differs" cell in digits and printed form."""
+    for name in ("gemini", "nuqta", "ain"):
+        x = (c.get("readings") or {}).get(name)
+        if x is not None and x.strip() and pdfnumbers.key_of(x) == pdfnumbers.key_of(v["pdf"]) and \
+                pdfnumbers.form_of(x) == pdfnumbers.form_of(pdfnumbers.as_printed(v["pdf"], x)):
+            return name
+    return None
+
+
+def has_flag(flags: list, kind: str, c: dict) -> bool:
+    return any(f.get("kind") == kind and (f.get("r"), f.get("c")) == (c["r"], c["c"]) for f in flags)
+
+
+def row_runs(rows: list[int]) -> str:
+    out: list[list[int]] = []
+    for r in sorted(rows):
+        if out and r == out[-1][1] + 1:
+            out[-1][1] = r
+        else:
+            out.append([r, r])
+    return ", ".join(f"{a}-{b}" if b > a else f"{a}" for a, b in out)
+
+
+def layout_flags(lay: dict) -> list[dict]:
+    """Table flags from the row check's row layout (pdfnumbers.row_layout); row numbers from 1."""
+    out = []
+    if lay.get("mirrored"):
+        one = len(lay["mirrored"]) == 1
+        out.append(f"columns: label row{'' if one else 's'} {row_runs(lay['mirrored'])} {'is' if one else 'are'} "
+                   "written in mirrored column order (the PDF row has the same numbers right to left)")
+    for m in lay.get("missing", []):
+        n = len(m["rows"])
+        out.append(f"rows: the PDF text has {n} number row{'' if n == 1 else 's'} that the label does not have, "
+                   f"after label row {m['after']} ({' / '.join(m['rows'])[:120]})")
+    if lay.get("extra"):
+        one = len(lay["extra"]) == 1
+        out.append(f"rows: label row{'' if one else 's'} {row_runs(lay['extra'])} "
+                   f"{'has' if one else 'have'} numbers but no PDF row")
+    for m in lay.get("mixed", []):
+        n = len(m["rows"])
+        out.append(f"rows: label row{'' if len(m['label_rows']) == 1 else 's'} {row_runs(m['label_rows'])} and the "
+                   f"{n} PDF number row{'' if n == 1 else 's'} after label row {m['after']} do not line up")
+    return [{"kind": "structure", "note": f} for f in out]
+
+
+def pdf_number_rows(db: DB, t, g: dict, flags: list, layer: tuple | None = None,
+                    gem_lines: dict | None = None) -> dict:
     """The row check of pdfnumbers.py applied to the decided grid (see the module doc of this file)."""
-    r = pdfnumbers.check_table(db, t, g)
-    settled = Counter()
+    r = pdfnumbers.check_table(db, t, g, layer)
+    settled, disputed = Counter(), Counter()
     for c in g["cells"]:
         v = r["cells"].get((c["r"], c["c"]))
         if v is None:
             continue
         c["pdf_row"] = {k: v[k] for k in ("verdict", "why", "pdf", "pdf_form", "box") if k in v}
+        how = c.get("how") or ""
+        if v["verdict"] == "differs" and (how == "vote" or how.startswith("rule: ")):
+            name = matching_reading(c, v)
+            if name:
+                old = c["text"]
+                c["text"], c["how"] = c["readings"][name], f"rule: {name} matches the PDF row"
+                c["pdf_row"].update(verdict="match", replaced=old)
+                if name == "gemini" and (gem_lines or {}).get((c["r"], c["c"])):
+                    c["lines"] = gem_lines[(c["r"], c["c"])]
+                if RISKY.search(c["text"] or ""):
+                    c["risky"] = True
+                else:
+                    c.pop("risky", None)
+                flags.append({"r": c["r"], "c": c["c"], "kind": "rule", "note": c["how"]})
+                disputed["reading matches the PDF row"] += 1
+                continue
+            if how not in ONE_SOURCE:
+                if not has_flag(flags, "digits", c):
+                    flags.append({"r": c["r"], "c": c["c"], "kind": "digits",
+                                  "note": f"PDF digits in this row: {v['pdf_form']}", "choice": v["pdf_form"]})
+                disputed["no reading matches the PDF row"] += 1
+                continue
         if c.get("how") not in ONE_SOURCE:
             continue
         if v["verdict"] in ("match", "digits_match", "differs") and not c.get("box"):
@@ -219,8 +307,10 @@ def pdf_number_rows(db: DB, t, g: dict, flags: list) -> dict:
             flags.append({"r": c["r"], "c": c["c"], "kind": "digits",
                           "note": f"PDF digits in this row: {v['pdf_form']}", "choice": v["pdf_form"]})
         settled[v["verdict"]] += 1
+    flags += layout_flags(r.get("layout") or {})
     return {"ran": r["ran"], "reason": r["reason"], "order": r.get("order"), "counts": r["counts"],
-            "one_source": dict(settled), "pdf_rows_left": r.get("pdf_rows_left", [])}
+            "one_source": dict(settled), "disputed": dict(disputed), "pdf_rows_left": r.get("pdf_rows_left", []),
+            "layout": r.get("layout")}
 
 
 def main() -> None:

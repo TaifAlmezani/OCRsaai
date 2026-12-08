@@ -4,30 +4,43 @@ table and counts set in the batch config (r3_pick section), and writes the batch
   python -m ocrsaai.tables.r3_pick <batch>            # pages.jsonl and pick_report.md
   python -m ocrsaai.tables.r3_pick <batch> --sheets   # contact sheets of every picked table, 20 per sheet
 
-Settings (r3_pick): seed; kinds, each [name, source, tables wanted, filter]; max_per_pdf (default 2);
-max_tables_per_page (default 3); max_rows and max_cols (size caps of the kind's own table, default 45 and 14);
+Settings (r3_pick): seed; kinds, each [name, source, tables wanted, filter] or [name, source, tables wanted, filter,
+{options of this kind}]; max_per_pdf (default 2); max_tables_per_page (default 3); max_rows and max_cols (size caps
+of the kind's own table, default 45 and 14); max_cells (cap on the kind's own table's cells, default none);
+prefer_cells [lo, hi] (pages whose own tables all have lo to hi cells are taken first, the others after them;
+default none); serial_ltr_sources (sources whose serial or index column may give an ltr hint; default all);
 exclude_batches (pages of these batches are never picked; batch1 always); skip_pages (page ids left out by hand,
 e.g. after the eye check of the contact sheets); fallback {kind: kind} (who gets the places of a kind that cannot
 be filled; default the nearest kind in the list with the same source).
+Options of a kind override max_per_pdf, max_tables_per_page, max_rows, max_cols, max_cells and prefer_cells for that
+kind only (null turns a cap off). max_per_pdf counts the batch's pages of a PDF, so a kind with a higher cap may
+take more pages of a PDF than the others, never fewer. Cells of a table: rows x columns, rows being the larger of
+the inventory grid's rows and its text lines (as for max_rows), columns the grid's; a table without an inventory
+grid has no known cell count and fails max_cells and prefer_cells.
 
 Direction hint per table, from the inventory's dir_guess (a person confirms every direction later): rtl when the
 guess is rtl (right 20 of 20 in the eye check); ltr only when the guess is ltr and a year column, a serial column
-(from 1, or headed م / No.) or an index column on the left voted for it (right 5 of 5 for years); everything else
-is unsure (a label column on the left alone was right 0 of 11; unsure tables were right to left 18 of 20). A
-number sequence that does not start at 1 is not counted as a serial column. The reasons go in table_dir_why.
+(from 1, or headed م / No.) or an index column on the left voted for it (right 5 of 5 for years; the serial and
+index signals only for the sources in serial_ltr_sources); everything else is unsure (a label column on the left
+alone was right 0 of 11; unsure tables were right to left 18 of 20). A number sequence that does not start at 1 is
+not counted as a serial column. The reasons go in table_dir_why.
 Eye check of the r3p1 picks (four contact-sheet rounds): every year-column table was ltr; a serial or index column
 on the left fired mostly on GASTAT tables of contents (the page-number column on the left; 11 of 11 were really
-right to left), so GASTAT ltr_serial picks need the contact sheet before they are kept.
+right to left), so GASTAT ltr_serial picks need the contact sheet before they are kept, and a batch may leave GASTAT
+out of serial_ltr_sources (r3b1).
 
 Filters (a page is picked for the kind of one of its tables, the kind's own table): ltr_years and ltr_serial (the
 ltr hint and its signal), mirror (label columns on both sides and bilingual), rtl_styled (rtl hint, column_fill
-or cell_highlight), rtl_spans (rtl hint, has_spans or multi_header), rtl_arabic_digits (rtl hint, 5 or more
-Arabic-Indic digits, the inventory's own count), scan (no text layer under the box). The kind's own table must
+or cell_highlight), rtl_spans (rtl hint, has_spans or multi_header), rtl_totals (rtl hint, totals_row),
+rtl_rowheader_plain (rtl hint, a label column on the right and none on the left, no spans and no multi_header),
+rtl_arabic_digits (rtl hint, 5 or more Arabic-Indic digits, the inventory's own count), scan (no text layer under
+the box). The kind's own table must
 have no inventory error, under half of its box marked chart or image by the layout model, upright glyphs (orient
-"0", or none known), and at most max_rows rows (grid rows or text lines) and max_cols columns.
+"0", or none known), and at most max_rows rows (grid rows or text lines), max_cols columns and max_cells cells.
 A page is never picked when it is in batch1, an excluded batch or skip_pages, has more than max_tables_per_page
-table boxes, has a table with an inventory error or sideways glyphs, has a PDF /Rotate (no PDF grid, no glyph
-direction), its boxes are not in crops.py's order, or filters.render_problem fires on its image.
+table boxes (of the kind it is picked for), has a table with an inventory error or sideways glyphs, has a PDF
+/Rotate (no PDF grid, no glyph direction), its boxes are not in crops.py's order, or filters.render_problem fires
+on its image. Inside a kind, pages whose own tables fit prefer_cells come first, each group shuffled as below.
 All deduped table boxes of a picked page are kept in crops.py's order, so table k is the inventory's k (chart
 boxes too: Gemini's not-a-table answer handles them). Kinds are filled in list order; inside a kind the pages are
 shuffled (random.Random(f"{seed}:{kind name}")) and the PDFs take turns; pages in skip_pages are passed over
@@ -44,7 +57,8 @@ Row of pages.jsonl: the fields of pick.row_for without direction_hint (id, sourc
 n_tables, rotation, scan, layout_wh, tables_layout, dropped_boxes [], src) plus image, table_dirs {"<k>": "rtl" |
 "ltr" | "unsure"}, table_dir_why {"<k>": [reasons]}, table_inventory {"<k>": inventory row with styled = its
 style list}, group, group_name and split (r3_export.group_of, split_of with record=False).
-pick_report.md counts pages and tables per kind and every table on the picked pages by what the inventory says.
+pick_report.md counts pages and tables per kind, every table on the picked pages by what the inventory says, and
+their cells (median, 90th percentile, max, total).
 """
 from __future__ import annotations
 
@@ -68,12 +82,14 @@ LTR_SERIAL = {"serial column on the left -> ltr", "serial column (header م/No.)
               "index column (numbers or codes going up) on the left -> ltr"}
 DROP = ("tid", "pid", "source", "pdf", "page", "page_id", "group", "sample", "weight", "layout_wh", "seconds",
         "page_seconds", "in_batch1", "in_batch2", "rotation")
-DEFAULTS = {"max_per_pdf": 2, "max_tables_per_page": 3, "max_rows": 45, "max_cols": 14, "exclude_batches": [],
-            "skip_pages": [], "fallback": {}}
+DEFAULTS = {"max_per_pdf": 2, "max_tables_per_page": 3, "max_rows": 45, "max_cols": 14, "max_cells": None,
+            "prefer_cells": None, "serial_ltr_sources": None, "exclude_batches": [], "skip_pages": [], "fallback": {}}
+KIND_KEYS = ("max_per_pdf", "max_tables_per_page", "max_rows", "max_cols", "max_cells", "prefer_cells")
 
 
-def hint(r: dict) -> tuple[str, list[str], str | None]:
-    """(direction hint, reasons, ltr signal "years" or "serial")."""
+def hint(r: dict, serial_sources: list[str] | None = None) -> tuple[str, list[str], str | None]:
+    """(direction hint, reasons, ltr signal "years" or "serial"); the serial signal only counts for a source in
+    serial_sources (None = every source)."""
     ev = list(r.get("dir_evidence") or [])
     g = r.get("dir_guess")
     if g == "rtl":
@@ -81,8 +97,11 @@ def hint(r: dict) -> tuple[str, list[str], str | None]:
     if g == "ltr":
         if LTR_YEARS & set(ev):
             return "ltr", [f"inventory guess ltr: {e}" for e in ev], "years"
-        if LTR_SERIAL & set(ev):
+        if LTR_SERIAL & set(ev) and (serial_sources is None or r.get("source") in serial_sources):
             return "ltr", [f"inventory guess ltr: {e}" for e in ev], "serial"
+        if LTR_SERIAL & set(ev):
+            return "unsure", ["inventory guessed ltr from a serial or index column on the left, not used for this "
+                              "source (tables of contents)"] + ev, None
         return "unsure", ["inventory guessed ltr without a year, serial or index column on the left (a label column "
                           "alone was right 0 of 11)"] + ev, None
     return "unsure", [f"inventory: {e}" for e in ev] or ["inventory: no signal"], None
@@ -104,12 +123,18 @@ def ar_digits(r: dict) -> bool:
     return (r.get("ar_digits") or 0) >= 5
 
 
+def rowheader_plain(r: dict) -> bool:
+    return bool(r.get("stub_right") and not r.get("stub_left") and not spans(r))
+
+
 FILTERS = {
     "ltr_years": lambda r, h: h[0] == "ltr" and h[2] == "years",
     "ltr_serial": lambda r, h: h[0] == "ltr" and h[2] == "serial",
     "mirror": lambda r, h: is_mirror(r),
     "rtl_styled": lambda r, h: h[0] == "rtl" and styled_new(r),
     "rtl_spans": lambda r, h: h[0] == "rtl" and spans(r),
+    "rtl_totals": lambda r, h: h[0] == "rtl" and r.get("totals_row") is True,
+    "rtl_rowheader_plain": lambda r, h: h[0] == "rtl" and rowheader_plain(r),
     "rtl_arabic_digits": lambda r, h: h[0] == "rtl" and ar_digits(r),
     "scan": lambda r, h: r.get("scan") is True,
 }
@@ -121,14 +146,37 @@ def size(r: dict) -> tuple[int, int]:
     return rows, g.get("n_cols") or 0
 
 
+def cells(r: dict) -> int | None:
+    rows, cols = size(r)
+    return rows * cols if r.get("grid") and cols else None
+
+
 def sideways(r: dict) -> bool:
     return r.get("orient") not in ("0", None)
 
 
-def own_ok(r: dict, pc: dict) -> bool:
+def own_ok(r: dict, kc: dict) -> bool:
     rows, cols = size(r)
+    n = cells(r)
     return not r.get("error") and (r.get("chart_overlap") or 0) <= 0.5 and not sideways(r) \
-        and rows <= pc["max_rows"] and cols <= pc["max_cols"]
+        and (kc["max_rows"] is None or rows <= kc["max_rows"]) and (kc["max_cols"] is None or cols <= kc["max_cols"]) \
+        and (kc["max_cells"] is None or (n is not None and n <= kc["max_cells"]))
+
+
+def preferred(rows: list[dict], ks: list[int], kc: dict) -> bool:
+    if not kc["prefer_cells"]:
+        return True
+    lo, hi = kc["prefer_cells"]
+    return all(cells(r) is not None and lo <= cells(r) <= hi for r in rows if r["k"] in ks)
+
+
+def kind_cfg(kind: list, pc: dict) -> dict:
+    extra = kind[4] if len(kind) > 4 else {}
+    unknown = set(extra) - set(KIND_KEYS)
+    if unknown:
+        raise SystemExit(f"kind {kind[0]}: unknown options {', '.join(sorted(unknown))} "
+                         f"(known: {', '.join(KIND_KEYS)})")
+    return {**{k: pc[k] for k in KIND_KEYS}, **extra}
 
 
 def page_static_problem(rows: list[dict], pc: dict) -> str | None:
@@ -255,11 +303,11 @@ def turns(cands: list, rng: random.Random) -> list:
     return out
 
 
-def row_for(pool: Pool, rows: list[dict], kind: str, filt: str, ks: list[int]) -> dict:
+def row_for(pool: Pool, rows: list[dict], kind: str, filt: str, ks: list[int], serial_sources=None) -> dict:
     p = pool.page(rows[0])
     dirs, why, inv = {}, {}, {}
     for r in rows:
-        h = hint(r)
+        h = hint(r, serial_sources)
         dirs[str(r["k"])], why[str(r["k"])] = h[0], h[1]
         inv[str(r["k"])] = {**{k: v for k, v in r.items() if k not in DROP}, "styled": r.get("style") or []}
     row = {"id": p.id, "source": p.source, "pdf": p.pdf, "page": p.page, "kind": kind,
@@ -279,14 +327,17 @@ def pick(batch: str, cfg: dict) -> list[dict]:
     for k in kinds:
         if k[3] not in FILTERS:
             raise SystemExit(f"unknown filter {k[3]!r} (known: {', '.join(FILTERS)})")
+    kcs = [kind_cfg(k, pc) for k in kinds]
+    ser = pc["serial_ltr_sources"]
     inv = inventory()
     excluded = earlier_pages(batch, pc["exclude_batches"])
     skip = set(pc["skip_pages"])
     pool = Pool(cfg["filters"]["render"])
     left: Counter = Counter()
     static = {}
+    most = {**pc, "max_tables_per_page": max(kc["max_tables_per_page"] for kc in kcs)}
     for pid, rows in inv.items():
-        why = "page of an excluded batch" if pid in excluded else page_static_problem(rows, pc)
+        why = "page of an excluded batch" if pid in excluded else page_static_problem(rows, most)
         static[pid] = why
         if why:
             left[why] += 1
@@ -294,37 +345,38 @@ def pick(batch: str, cfg: dict) -> list[dict]:
     per_pdf: Counter = Counter()
     got: Counter = Counter()
     queue: dict[str, list] = {}
-    for name, source, _, filt in kinds:
-        cands = []
+    for (name, source, _, filt, *_), kc in zip(kinds, kcs):
+        cands, later = [], []
         for pid, rows in inv.items():
-            if rows[0]["source"] != source or static[pid]:
+            if rows[0]["source"] != source or static[pid] or len(rows) > kc["max_tables_per_page"]:
                 continue
-            ks = [r["k"] for r in rows if FILTERS[filt](r, hint(r)) and own_ok(r, pc)]
+            ks = [r["k"] for r in rows if FILTERS[filt](r, hint(r, ser)) and own_ok(r, kc)]
             if ks:
-                cands.append((pid, rows[0]["pdf"], ks))
-        queue[name] = turns(cands, random.Random(f"{pc['seed']}:{name}"))
+                (cands if preferred(rows, ks, kc) else later).append((pid, rows[0]["pdf"], ks))
+        rng = random.Random(f"{pc['seed']}:{name}")
+        queue[name] = turns(cands, rng) + turns(later, rng)
     found = Counter({name: len(q) for name, q in queue.items()})
 
     def fill(i: int, n: int) -> int:
-        name, _, _, filt = kinds[i]
+        name, _, _, filt, *_ = kinds[i]
         start = got[name]
         while got[name] - start < n and queue[name]:
             pid, pdf, ks = queue[name].pop(0)
-            if pid in taken or per_pdf[pdf] >= pc["max_per_pdf"]:
+            if pid in taken or per_pdf[pdf] >= kcs[i]["max_per_pdf"]:
                 continue
             why = "skip_pages" if pid in skip else pool.problem(inv[pid][0])
             if why:
                 left[why.split(":")[0]] += 1
                 continue
-            taken[pid] = row_for(pool, inv[pid], name, filt, ks)
+            taken[pid] = row_for(pool, inv[pid], name, filt, ks, ser)
             per_pdf[pdf] += 1
             got[name] += len(ks)
         return got[name] - start
 
     moved = []
-    for i, (name, _, n, _) in enumerate(kinds):
+    for i, (name, _, n, *_) in enumerate(kinds):
         fill(i, n)
-    for i, (name, source, n, _) in enumerate(kinds):
+    for i, (name, source, n, *_) in enumerate(kinds):
         short = n - got[name]
         if short <= 0:
             continue
@@ -343,6 +395,14 @@ def pick(batch: str, cfg: dict) -> list[dict]:
     return rows
 
 
+def spread(values: list[int]) -> str:
+    if not values:
+        return "none"
+    v = sorted(values)
+    mid = v[len(v) // 2] if len(v) % 2 else (v[len(v) // 2 - 1] + v[len(v) // 2]) / 2
+    return f"median {mid:g}, 90th percentile {v[min(len(v) - 1, int(0.9 * len(v)))]}, max {v[-1]}, total {sum(v)}"
+
+
 def report(batch, pc, kinds, rows, got, found, moved, left, inv) -> None:
     by_kind = Counter(r["kind"] for r in rows)
     tables = [(r, t) for r in rows for t in inv[r["id"]]]
@@ -350,7 +410,7 @@ def report(batch, pc, kinds, rows, got, found, moved, left, inv) -> None:
     lines = [f"# {batch}: R3 page pick (seed {pc['seed']}, from the R3 inventory)", "",
              "| Kind | Source | Filter | Tables wanted | Kind tables got | Pages | All tables on the pages | "
              "Candidate pages |", "|---|---|---|---|---|---|---|---|"]
-    for name, source, n, filt in kinds:
+    for name, source, n, filt, *_ in kinds:
         lines.append(f"| {name} | {source} | {filt} | {n} | {got[name]} | {by_kind[name]} | {n_kind_tables[name]} | "
                      f"{found[name]} |")
     groups = {r["group"]: r["split"] for r in rows}
@@ -368,9 +428,13 @@ def report(batch, pc, kinds, rows, got, found, moved, left, inv) -> None:
     for name, n in short:
         if not any(a == name for a, _, _ in moved):
             lines.append(f"Kind {name} is {n} tables short and no other kind could take its places.")
+    known = [cells(t) for _, t in tables if cells(t) is not None]
+    own = [cells(t) for r, t in tables if cells(t) is not None and t["k"] in kind_tables(r)]
+    lines += ["", f"Cells per table (inventory rows x columns): all tables on the pages {spread(known)} "
+              f"({len(tables) - len(known)} without a known size); the kinds' own tables {spread(own)}."]
     count = Counter()
     for _, t in tables:
-        h = hint(t)[0]
+        h = hint(t, pc["serial_ltr_sources"])[0]
         count[f"hint {h}"] += 1
         for label, ok in (("mirror (label columns both sides, bilingual)", is_mirror(t)),
                           ("label columns both sides (any)", t.get("stub_both")), ("bilingual", t.get("bilingual")),
@@ -394,6 +458,11 @@ def report(batch, pc, kinds, rows, got, found, moved, left, inv) -> None:
     print("\n".join(lines))
 
 
+def kind_tables(row: dict) -> set[int]:
+    """The kind's own tables of a pages.jsonl row (its reason "<filter>: table 0, 2")."""
+    return {int(k) for k in row["reason"].split(": table ")[1].split(", ")}
+
+
 def sheets(batch: str, cfg: dict) -> list[Path]:
     """Contact sheets of every table on the picked pages, cut with crops.py's margin, 20 per sheet, labelled with
     the table id, kind (* = the kind's own table), direction hint and split."""
@@ -406,7 +475,7 @@ def sheets(batch: str, cfg: dict) -> list[Path]:
         img = cv2.imread(pg["image"])
         H, W = img.shape[:2]
         sx, sy = W / pg["layout_wh"][0], H / pg["layout_wh"][1]
-        own = {int(k) for k in pg["reason"].split(": table ")[1].split(", ")}
+        own = kind_tables(pg)
         for k, b in enumerate(pg["tables_layout"]):
             x0, y0, x1, y1 = b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy
             mx = max(cc["margin_min_px"], cc["margin_share"] * (x1 - x0))

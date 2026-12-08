@@ -43,7 +43,7 @@ def build(batch: str) -> str:
     if nt:
         out += ["", "Not labelled, with the reason:", ""] + [f"- `{t['id']}`: {t['error'] or t['status']}" for t in nt]
 
-    acc, sup, how, fl = Counter(), Counter(), Counter(), Counter()
+    acc, sup, how, fl, sk, rows_not_run = Counter(), Counter(), Counter(), Counter(), Counter(), Counter()
     banded = qwen_asked = qwen_ok = 0
     for t in tmain:
         d = (db.get(t["id"], "decided") or {}).get("data") or {}
@@ -54,9 +54,15 @@ def build(batch: str) -> str:
             sup["+".join(s["support"])] += 1
         for c in (d.get("grid") or {}).get("cells", []):
             how[c.get("how") or "?"] += 1
+        kinds = set()
         for f in json.loads(t["flags"] or "[]"):
             if isinstance(f, dict):
                 fl[f.get("kind")] += 1
+                if f.get("kind") == "structure":
+                    kinds.add(f["note"].split(":")[0])
+        sk.update(kinds)
+        if d.get("pdf_rows") and not d["pdf_rows"].get("ran"):
+            rows_not_run[d["pdf_rows"].get("reason") or "?"] += 1
         g = db.get(t["id"], "gemini")
         banded += bool(g and (g["data"] or {}).get("banded"))
         q = db.get(t["id"], "qwen")
@@ -69,13 +75,29 @@ def build(batch: str) -> str:
     labels = {"gemini+pdf": "Gemini matches the PDF digits", "vote": "two or more readers agree",
               "gemini only": "Gemini only (no second reading)", "unsure": "readers disagree (yellow)",
               "gemini+pdf row": "Gemini matches the PDF number in its row (digits and form)",
-              "gemini+pdf row (digits)": "Gemini matches the PDF digits in its row, printed form differs (blue)"}
+              "gemini+pdf row (digits)": "Gemini matches the PDF digits in its row, printed form differs (blue)",
+              "rule: Gemini (no reading matches the PDF)": "readers disagree, no reading matches the PDF: Gemini's"}
+    for r in ("gemini", "nuqta", "ain"):
+        name = {"gemini": "Gemini", "nuqta": "Nuqta", "ain": "AIN"}[r]
+        labels[f"rule: {r} matches the PDF digits"] = f"readers disagree, {name} matches the PDF digits under the cell"
+        labels[f"rule: {r} matches the PDF row"] = (f"vote or rule overturned: {name} matches the PDF number in its "
+                                                    "row (not shown as confirmed)")
     out += table(["Cells settled by", "Cells", "Share"],
                  [(labels.get(k, k), v, f"{100 * v / total:.1f}%") for k, v in how.most_common()])
     fnames = {"cell": "yellow: readers disagree", "digits": "red: digits differ from the PDF",
               "total": "red: total does not add up", "structure": "structure (banner)", "rule": "settled by the PDF-then-Gemini rule",
-              "gemini_only": "Gemini-only note", "judge": "second check disagrees", "sample": "random check of an accepted page"}
+              "gemini_only": "Gemini-only note", "judge": "second check disagrees", "sample": "random check of an accepted page",
+              "form": "blue: digits match the PDF in their row, printed form differs (PDF form offered)"}
     out += ["", "## Flags", ""] + table(["Flag", "Count"], [(fnames.get(k, k), v) for k, v in fl.most_common()])
+    snames = {"columns": "label rows in mirrored column order (PDF row check)",
+              "rows": "rows missing, extra or out of line against the PDF text (PDF row check)",
+              "direction": "direction to confirm or Gemini's direction differs", "structure": "grid: sources disagree or rows lack cells",
+              "tatweel": "read with the shortened-tatweel retry"}
+    if sk:
+        out += ["", "Structure flags by type (table banner):", ""] + \
+            table(["Structure flag", "Tables"], [(snames.get(k, k), v) for k, v in sk.most_common()])
+    if rows_not_run:
+        out += ["", "PDF row check not run:", ""] + table(["Reason", "Tables"], rows_not_run.most_common())
 
     left_pages = {t["page"] for t in tmain if t["status"] == "needs_review"}
     out += ["", "## Left for review", "",

@@ -16,11 +16,17 @@ boundaries from the PDF grid or the table model, else white gaps in the image, s
 after the first is sent with the table's header rows on top for context, and Gemini writes only the body
 rows below them. The bands are joined into one grid; a band whose width differs is listed in the problems.
 The first (looping) answer is kept as source "gemini_loop" so its cost still counts.
+Band answer cap: the token cap below, sized to the band's share of the table's cells (the band's height over the
+crop's height, the header strip above the red line not counted), with the same settings; with min_tokens =
+max_tokens (batch 1 and 2) every band call asks for max_tokens as before. With gemini.char_loop_run > 0 a band
+answer that is a character loop (see Character loops) stops the table: error "char_loop" under "gemini" with the
+band number, the character and its run (raw cut to 4,000 characters); a band is not retried. With char_loop_run 0
+such a band stays "band k: no_table" as before.
 
 Answer length cap: a whole-table call asks for at most cells x gemini.tokens_per_cell + gemini.tokens_base
 tokens, kept between gemini.min_tokens and gemini.max_tokens; cells is the larger cell count of the PDF grid and
 the table model's grid. A table with neither gets gemini.max_tokens. With min_tokens = max_tokens (tables.yaml,
-batch 1 and 2) every call asks for max_tokens as before. Band calls keep their own cap.
+batch 1 and 2) every call asks for max_tokens as before. Band calls use the same cap for their share (see Bands).
 
 Character loops (gemini.char_loop_run > 0; 0 keeps the old handling): an answer in which one character repeats
 char_loop_run times in a row (a stretched word written with hundreds of tatweel ـ, dot or dash leaders), or that
@@ -186,11 +192,12 @@ def grid_cells(db: DB, tid: str, source: str) -> int:
     return len((r["data"]["grid"] if "grid" in r["data"] else r["data"])["cells"])
 
 
-def token_cap(db: DB, t, gcfg: dict) -> int:
+def token_cap(db: DB, t, gcfg: dict, share: float = 1.0) -> int:
     n = max(grid_cells(db, t["id"], s) for s in ("pdfgrid", "tsr"))
     if not n:
         return gcfg["max_tokens"]
-    return int(min(gcfg["max_tokens"], max(gcfg["min_tokens"], n * gcfg["tokens_per_cell"] + gcfg["tokens_base"])))
+    return int(min(gcfg["max_tokens"],
+                   max(gcfg["min_tokens"], n * share * gcfg["tokens_per_cell"] + gcfg["tokens_base"])))
 
 
 def char_run(text: str) -> tuple[str, int]:
@@ -311,9 +318,26 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
         db.put(t["id"], "gemini_loop", False, old["data"], error="loop", usd=old["usd"], seconds=old["seconds"])
     img = cv2.imread(str(local(t["crop"])))
     bands = band_plan(db, t, img, rows_per_band)
-    usd, parts, meta = 0.0, [], {}
-    first = await caller.ask(PROMPTS[prompt_version] + BAND_FIRST, b64png(img[bands[0][0]:bands[0][1]]))
+    usd, parts = 0.0, []
+    H = img.shape[0]
+    meta = {"model": caller.cfg["model"], "prompt": prompt_version, "effort": caller.cfg["effort"],
+            "bands": [list(b) for b in bands], "banded": True}
+
+    def cap(a, b):
+        return token_cap(db, t, caller.cfg, (b - a) / H)
+
+    def looped(k, r):
+        run = char_loop(r.get("text", ""), r.get("finish"), caller.cfg["char_loop_run"]) if "error" not in r else None
+        if run:
+            db.put(t["id"], "gemini", False, {"raw": r["text"][:4000], **meta, "band": k, **run}, usd=usd,
+                   error="char_loop", seconds=time.time() - t0)
+        return bool(run)
+
+    first = await caller.ask(PROMPTS[prompt_version] + BAND_FIRST, b64png(img[bands[0][0]:bands[0][1]]),
+                             max_tokens=cap(*bands[0]))
     usd += first.get("usd", 0.0)
+    if looped(1, first):
+        return
     if "error" in first or not grid.extract_table(first["text"]):
         db.put(t["id"], "gemini", False, {"bands": [list(b) for b in bands]}, usd=usd,
                error=f"band 1: {first.get('error') or 'no_table'}", seconds=time.time() - t0)
@@ -338,12 +362,14 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
             text = PROMPTS[prompt_version] + (BAND_HEADER_R3 if r3 else BAND_HEADER)
         else:
             text = PROMPTS[prompt_version] + (BAND_PLAIN_R3 if r3 else BAND_PLAIN)
-        return await caller.ask(text, b64png(body))
+        return await caller.ask(text, b64png(body), max_tokens=cap(a, b))
 
     rest = await asyncio.gather(*(one(a, b) for a, b in bands[1:]))
     problems, heads = [], []
     for k, r in enumerate(rest, 2):
         usd += r.get("usd", 0.0)
+        if looped(k, r):
+            return
         h = grid.extract_table(r.get("text", "")) if "error" not in r else None
         if not h:
             db.put(t["id"], "gemini", False, {"bands": [list(b) for b in bands]}, usd=usd,
@@ -365,8 +391,6 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
     joined = grid.from_cells({"dir": g1.get("dir"), "cells": cells,
                               **({"caption": g1["caption"]} if r3 and g1.get("caption") else {})})
     joined["problems"] = problems + joined["problems"]
-    meta = {"model": caller.cfg["model"], "prompt": prompt_version, "effort": caller.cfg["effort"],
-            "bands": [list(b) for b in bands], "banded": True}
     loop = grid.repeated_rows(joined)
     html = r3_format.to_html(joined) if r3 else grid.to_html(joined)
     db.put(t["id"], "gemini", not loop, {"html": html, "grid": joined, **meta},

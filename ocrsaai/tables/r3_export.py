@@ -1,7 +1,7 @@
 """Exports person-saved tables as the R3 delivery of the data request (DATA_REQUEST v6.2, 1.5 and R3).
 
   python -m ocrsaai.tables.r3_export --batches batch1 [batch2 ...] --out <dir> [--people <yaml>]
-                                     [--dry-run-allow-unchecked]
+                                     [--dry-run-allow-unchecked] [--photos none|replace|add]
 
 Writes into <dir>:
   r3_tables.jsonl     one row per table, the fields of request 1.5 plus group_name, page_image, table_box_in_page,
@@ -34,6 +34,16 @@ is the gazette issue, "ummalqura:<pdf stem>", named "issue <pdf stem>". Any othe
 ["ar", "en"] when the table has at least 3 Latin words and they are at least 10% of the words with letters (a
 word is a run without spaces; Latin = two or more Latin letters, Arabic = any Arabic letter). The tables.db files
 are opened read-only.
+
+--photos (default none: no photo is read, the output is the same as without the option) uses the phone photos of
+printed pages that r3_photos.py accepted (DATA_ROOT/tables/<batch>/photos/photos.jsonl, status accepted, after
+the person's overrides). A photo carries the label of its table, so it goes out only when its table goes out.
+replace: a table with an accepted photo is delivered as the photo instead of the digital crop: same id, image
+images/<id>.jpg (the photo crop), capture "phone_photo", conditions (the list, may be empty), source with
+"; phone photo of the printed page" appended; with several photos the first by photo file name. add: the digital
+row stays and every accepted photo is a second row "R3_<table id>_ph<i>" in the same way. Every other field is the
+table's own. A photo crop was turned upright with the table's rotation at intake time; when tables.rotation changed
+since, the crop is turned by the difference on export.
 """
 from __future__ import annotations
 
@@ -168,12 +178,39 @@ def why_out(t: sqlite3.Row, final: dict | None, people: dict) -> str | None:
     return None
 
 
+def accepted_photos(photos: Path) -> dict[str, list[dict]]:
+    """Table id -> its accepted photo rows, first by photo file name."""
+    out: dict[str, list[dict]] = {}
+    path = photos / "photos.jsonl"
+    if not path.exists():
+        return out
+    for line in open(path, encoding="utf-8"):
+        if line.strip():
+            r = json.loads(line)
+            if r.get("status") == "accepted" and r.get("table") and r.get("crop"):
+                out.setdefault(r["table"], []).append(r)
+    for v in out.values():
+        v.sort(key=lambda r: (r["photo"], r["crop"]))
+    return out
+
+
+def photo_row(row: dict, rid: str, ph: dict) -> dict:
+    new = {}
+    for k, v in row.items():
+        new[k] = {"id": rid, "image": f"images/{rid}.jpg", "source": f"{v}; phone photo of the printed page",
+                  "capture": "phone_photo"}.get(k, v)
+        if k == "capture":
+            new["conditions"] = [str(c) for c in ph.get("conditions") or []]
+    return new
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--batches", nargs="+", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--people", default=str(R3 / "people.yaml"))
     ap.add_argument("--dry-run-allow-unchecked", action="store_true")
+    ap.add_argument("--photos", choices=["none", "replace", "add"], default="none")
     a = ap.parse_args()
     people = {str(k): str(v) for k, v in (yaml.safe_load(open(a.people)) or {}).items()}
     out = Path(a.out)
@@ -183,12 +220,15 @@ def main() -> None:
         (out / d).mkdir(parents=True, exist_ok=True)
     rows, hashes, left, seen = [], [], Counter(), Counter()
     left_ids: dict[str, list[str]] = {}
+    n_photo, no_file = 0, []
     for batch in a.batches:
         path = DATA / "tables" / batch / "tables.db"
         if not path.exists():
             raise SystemExit(f"no tables.db for {batch}: {path}")
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         db.row_factory = sqlite3.Row
+        phdir = DATA / "tables" / batch / "photos"
+        shots = accepted_photos(phdir) if a.photos != "none" else {}
         for t in db.execute("SELECT * FROM tables ORDER BY id"):
             seen[batch] += 1
             final = json.loads(t["final"]) if t["final"] else None
@@ -221,9 +261,6 @@ def main() -> None:
             crop = img[y0:y1, x0:x1]
             if t["rotation"] in ROT:
                 crop = cv2.rotate(crop, ROT[t["rotation"]])
-            ip = out / "images" / f"{rid}.png"
-            cv2.imwrite(str(ip), crop)
-            hashes.append({"id": rid, "sha256": hashlib.sha256(ip.read_bytes()).hexdigest(), "dhash": dhash(crop)})
             page_image = f"pages/{t['page']}.png"
             if not (out / page_image).exists():
                 shutil.copyfile(local(p["image"]), out / page_image)
@@ -242,9 +279,35 @@ def main() -> None:
                 "page_image": page_image, "table_box_in_page": [x0, y0, x1, y1],
                 "source_doc_type": DOC_TYPE[rec["source"]], "has_spans": meta["has_spans"],
                 "header_rows": meta["header_rows"], "mirror_layout": bool(final.get("mirror"))})
-            rows.append(row)
+            shot = []
+            for ph in shots.get(t["id"], []):
+                if (phdir / ph["crop"]).is_file():
+                    shot.append(ph)
+                else:
+                    no_file.append(ph["crop"])
+            if a.photos == "replace" and shot:
+                shot = shot[:1]
+            else:
+                ip = out / "images" / f"{rid}.png"
+                cv2.imwrite(str(ip), crop)
+                hashes.append({"id": rid, "sha256": hashlib.sha256(ip.read_bytes()).hexdigest(),
+                               "dhash": dhash(crop)})
+                rows.append(row)
+            for ph in shot:
+                prid = rid if a.photos == "replace" else "R3_" + Path(ph["crop"]).stem
+                pp = out / "images" / f"{prid}.jpg"
+                turn = (t["rotation"] - ph.get("rotation", t["rotation"])) % 360
+                if turn in ROT:
+                    cv2.imwrite(str(pp), cv2.rotate(cv2.imread(str(phdir / ph["crop"])), ROT[turn]),
+                                [cv2.IMWRITE_JPEG_QUALITY, 92])
+                else:
+                    shutil.copyfile(phdir / ph["crop"], pp)
+                hashes.append({"id": prid, "sha256": hashlib.sha256(pp.read_bytes()).hexdigest(),
+                               "dhash": dhash(cv2.imread(str(pp)))})
+                rows.append(photo_row(row, prid, ph))
+                n_photo += 1
         db.close()
-    keep = {f"{r['id']}.png" for r in rows} | {Path(r["page_image"]).name for r in rows}
+    keep = {Path(r["image"]).name for r in rows} | {Path(r["page_image"]).name for r in rows}
     for d in ("images", "pages"):
         for f in (out / d).iterdir():
             if f.name not in keep:
@@ -264,6 +327,11 @@ def main() -> None:
             f"Left out: {sum(left.values())}", "", "| Left out because | Tables |", "|---|---|"]
     rep += [f"| {k} | {v} |" for k, v in left.most_common()]
     rep += ["", f"People file: {a.people}", f"Split registry: {SPLITS}", ""]
+    if a.photos != "none":
+        rep += [f"Phone photos (--photos {a.photos}): {n_photo} photo rows "
+                + ("delivered in place of the digital crop" if a.photos == "replace" else "added to the digital rows")
+                + f"; accepted photos whose crop file is missing: {len(no_file)}", ""]
+        rep += [f"- missing: {c}" for c in no_file] + ([""] if no_file else [])
     for k, ids in left_ids.items():
         if k.startswith(("eval", "saved by", "second checker", "labeller")):
             rep += [f"## {k}", ""] + [f"- {i}" for i in ids] + [""]

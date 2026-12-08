@@ -43,7 +43,26 @@ Verdict per number cell: "match" (digits and printed form equal), "digits_match"
 both forms kept), "differs" (paired with a token with other digits: the token kept), "unmatched" (with the
 reason). Paired cells get the token's box in crop pixels. A table is not checked when it is a scan, its crop was
 turned, its page is rotated, the text layer has no digits under the box, or it has no number cell; the result
-says why.
+says why. Glyph codes: when no word under the box is a number token and more than 30% of its characters are
+unmapped glyphs ("(cid:20)", the inventory's text_broken share), the reason is GLYPHS; such a text layer gives the
+PDF grid digits that are glyph numbers, not printed digits (Umm Al-Qura: "(cid:20)" is the digit 1).
+
+Rows of the table (result "layout"; nothing is changed, the caller only flags). Numbers are label rows counted from
+1, as the review page shows them. Paired rows (strong or weak) are the anchors.
+Mirrored rows: a label row with at least 2 numbers whose numbers are not the same read backwards, that is not an
+exact match of its paired PDF row, and whose numbers read right to left are exactly the numbers of one PDF row,
+all of them, in the same count: its own paired row, or for an unpaired label row an unpaired PDF row between the
+PDF rows of its paired neighbours (taken in order, each PDF row once). They are reported only when there are at
+least 2 of them or they are at least half of the label rows that are not an exact forward match; they then count
+as anchors for the rest.
+Between two anchors: PDF rows with at least 2 different numbers inside the known number columns (see Columns)
+that no label row took are "missing" (the label lacks them; reported after the label row of the upper anchor);
+label rows with at least 2 numbers, none paired, are "extra" (the PDF text has no such row); both in one gap are
+"mixed" (they do not line up). A gap whose label rows hold a number cell that is not checked (spans rows, several
+numbers) is left out, since its PDF rows may be the second line of such a cell. The "different numbers" rule
+leaves out the unit or item numbers of bilingual heading rows ("10 Kg ... ١٠ كجم"; pilot r3p1: 10 false flags on 6
+tables without it). Rows before the first and after the last anchor are never reported. Rows whose pairing is not
+certain are not "extra".
 """
 from __future__ import annotations
 
@@ -62,6 +81,7 @@ TO_ARABIC = str.maketrans(LATIN, "٠١٢٣٤٥٦٧٨٩")
 TO_PERSIAN = str.maketrans(LATIN, "۰۱۲۳۴۵۶۷۸۹")
 MIRROR = str.maketrans("()", ")(")
 VERDICTS = ("match", "digits_match", "differs", "unmatched")
+GLYPHS = "text layer is glyph codes (cid)"
 
 
 def key_of(s: str) -> str:
@@ -127,12 +147,20 @@ def read_words(pdf_path: str, page_no: int, box, size) -> tuple[list[dict], str]
         sx, sy = float(pg.width) / W, float(pg.height) / H
         bb = (max(0, box[0] * sx), max(0, box[1] * sy), min(pg.width, box[2] * sx), min(pg.height, box[3] * sy))
         try:
-            ws = pg.crop(bb).dedupe_chars().extract_words(keep_blank_chars=False, use_text_flow=False)
+            cut = pg.crop(bb)
+            chars = cut.chars
+            ws = cut.dedupe_chars().extract_words(keep_blank_chars=False, use_text_flow=False)
         except Exception as e:
             return [], f"text layer unreadable: {str(e)[:80]}"
     out = [{"text": w["text"], "x0": w["x0"] / sx, "x1": w["x1"] / sx, "top": w["top"] / sy,
             "bottom": w["bottom"] / sy} for w in ws if w.get("upright", True)]
-    return out, ""
+    return ([], GLYPHS) if glyph_codes(chars, out) else (out, "")
+
+
+def glyph_codes(chars: list[dict], words: list[dict]) -> bool:
+    """No number token among the words and more than 30% of the characters are unmapped glyphs."""
+    cid = sum(ch["text"].startswith("(cid:") for ch in chars)
+    return bool(chars) and cid > 0.3 * len(chars) and not tokens_of(words)
 
 
 def tokens_of(words: list[dict]) -> list[dict]:
@@ -427,22 +455,77 @@ def check(g: dict, tokens: list[dict], table_box=(0, 0), scale: float = 1.0) -> 
                   rows_paired_weak=sum(1 for x in res["rows"] if not x[2]),
                   pdf_rows_left=len(left))
     return {"ran": True, "reason": "", "order": "backwards" if rev else "forwards", "cells": cells,
-            "counts": counts, "pdf_rows_left": [" ".join(t["text"] for t in P[j]) for j in left]}
+            "counts": counts, "pdf_rows_left": [" ".join(t["text"] for t in P[j]) for j in left],
+            "layout": row_layout(L, P, res, rev, h, skipped)}
 
 
-def check_table(db, t, g: dict) -> dict:
-    """check() for one table of a batch: reads the page row and the PDF, or says why the check did not run."""
+def row_layout(L: list, P: list, res: dict, rev: bool, h: float, skipped: dict) -> dict:
+    """Mirrored, missing, extra and mixed rows of a checked table (see the module doc)."""
+    keys = [[key_of(backwards(t["text"]) if rev else t["text"]) for t in row] for row in P]
+    lab = [[x["key"] for x in row] for _, row in L]
+    pairs = {i: j for i, j, _ in res["rows"]}
+    used = set(pairs.values())
+    not_exact, mirrored, last = [], [], -1
+    for i, k in enumerate(lab):
+        if i in pairs and keys[pairs[i]] == k:
+            continue
+        not_exact.append(i)
+        if len(k) < 2 or k == k[::-1]:
+            continue
+        if i in pairs:
+            js = [pairs[i]]
+        else:
+            lo = max([pairs[a] for a in pairs if a < i], default=-1)
+            hi = min([pairs[a] for a in pairs if a > i], default=len(P))
+            js = [j for j in range(lo + 1, hi) if j not in used]
+        j = next((j for j in js if j > last and keys[j] == k[::-1]), None)
+        if j is not None:
+            mirrored.append((i, j))
+            used.add(j)
+            last = j
+    if not (len(mirrored) >= 2 or (mirrored and len(mirrored) >= 0.5 * len(not_exact))):
+        mirrored = []
+    anchors = sorted({**pairs, **dict(mirrored)}.items())
+    span = hulls(res["pairs"])
+    skipped_rows = {r for r, _ in skipped}
+    missing, extra, mixed = [], [], []
+    for (i0, j0), (i1, j1) in zip(anchors, anchors[1:]):
+        if any(L[i0][0] < r < L[i1][0] for r in skipped_rows):
+            continue
+        gi = [i for i in range(i0 + 1, i1) if i not in res["unsure"] and len(lab[i]) >= 2]
+        gj = [j for j in range(j0 + 1, j1) if j not in used and
+              len({keys[j][x] for x, t in enumerate(P[j]) if any(lo - 0.5 * h <= (t["x0"] + t["x1"]) / 2 <= hi + 0.5 * h
+                                                                 for lo, hi in span.values())}) >= 2]
+        after = L[i0][0] + 1
+        texts = [" ".join(t["text"] for t in P[j]) for j in gj]
+        if gj and not gi:
+            missing.append({"after": after, "rows": texts})
+        elif gi and not gj:
+            extra += [L[i][0] + 1 for i in gi]
+        elif gi and gj:
+            mixed.append({"after": after, "label_rows": [L[i][0] + 1 for i in gi], "rows": texts})
+    return {"mirrored": [L[i][0] + 1 for i, _ in mirrored], "missing": missing, "extra": extra, "mixed": mixed}
+
+
+def text_layer(db, t) -> tuple[list[dict] | None, str]:
+    """(words under the table box, "") or (None, why the row check cannot run) for one table of a batch."""
     p = db.page(t["page"])
     rec = json.loads(p["rec"])
     if rec.get("scan"):
-        return {"ran": False, "reason": "scan", "cells": {}, "counts": {}}
+        return None, "scan"
     if t["rotation"]:
-        return {"ran": False, "reason": "crop turned", "cells": {}, "counts": {}}
-    box = json.loads(t["box"])
+        return None, "crop turned"
     try:
-        words, why = read_words(str(local(rec["pdf"])), rec["page"], box, json.loads(p["size"]))
+        words, why = read_words(str(local(rec["pdf"])), rec["page"], json.loads(t["box"]), json.loads(p["size"]))
     except Exception as e:
-        return {"ran": False, "reason": f"error: {str(e)[:120]}", "cells": {}, "counts": {}}
+        return None, f"error: {str(e)[:120]}"
+    return (None, why) if why else (words, "")
+
+
+def check_table(db, t, g: dict, layer: tuple | None = None) -> dict:
+    """check() for one table of a batch: reads the page row and the PDF (or takes text_layer's answer), or says
+    why the check did not run."""
+    words, why = layer or text_layer(db, t)
     if why:
         return {"ran": False, "reason": why, "cells": {}, "counts": {}}
-    return check(g, tokens_of(words), box, t["scale"] or 1.0)
+    return check(g, tokens_of(words), json.loads(t["box"]), t["scale"] or 1.0)
