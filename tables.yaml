@@ -26,6 +26,11 @@
 # qwen       Qwen3.5-9B (local) writes the table as HTML as the fourth structure source. It runs only on
 #            tables the others did not settle (and on scans when scans: true).
 # structure  Two grids agree when this share of cell slots is the same.
+#            approx_boxes: give every cell of the chosen grid a box when no grid with boxes agrees with it, from
+#              the PDF words, number tokens and rules and the table model (cellboxes.py; cell fields box, box_how
+#              "pdf" / "tsr" / "interpolated", box_words). Boxes of a grid that does not agree, and the table
+#              model's own boxes (stretched on the short side), are replaced; boxes of an agreeing PDF grid are
+#              kept. Nuqta and AIN may then only confirm Gemini in those cells (decide.py). Off for batch 1 and 2.
 # cells      Nuqta and AIN read cells the cheap sources did not settle. A cell taller than one text line is
 #            cut into its lines and each line is read alone (AIN reads only the first line of a tall crop).
 # decide     How a cell and a table are settled.
@@ -104,6 +109,7 @@ qwen:
 
 structure:
   agree: 0.95
+  approx_boxes: false
 
 cells:
   voters: [A, B]

@@ -53,6 +53,23 @@ data_sources/pick_by_layout.py) to DATA_ROOT/tables/r3/pages/<page id>.png, and 
 DATA_ROOT/doc9_gastat/manifest.jsonl (matched by PDF stem). A render whose aspect differs from the layout
 scan's is refused. Nothing is written into DATA_ROOT/mining/.
 
+Duplicate guard: GASTAT prints the same table in several bulletins and a gazette notice can be repeated in the next
+issue, and a group must stay on one side of train/eval. Every table gets a content key from the PDF text layer inside
+its box (pdfnumbers.read_words: duplicate bold characters dropped, upright words): the number tokens
+(pdfnumbers.tokens_of) reduced to their digits, each written the smaller way of forwards and backwards (some text
+layers store numbers back to front), sorted; key "n<count>:" + the first 16 hex digits of the SHA-1 of the list. A
+table with fewer than 8 number tokens also needs its Arabic and Latin letter counts (letters of the text layer:
+broken in order, stable in count for the same typesetting) and gets the key "n<count>a<arabic>l<latin>:" + the hash
+of tokens and counts, but only with at least 40 letters; with fewer, or with no usable text layer (scan, glyph codes,
+rotated page), it has no key and is exempt (too little to tell two tables apart; the checker's image hash covers
+scans). The grid size is not in the key: the same table printed in another bulletin may be ruled differently; the
+token count stands for its size. Keys are cached in DATA_ROOT/tables/r3/inventory/content_keys.jsonl (one row per
+table: source, pdf, page, k, box, key, n_tokens, ar, lat, why; appended, the inventory files are never rewritten).
+While picking, a page is refused when one of its tables has the key of a table already picked in this batch, or of a
+table on a page of exclude_batches or dedupe_batches (default: every DATA_ROOT/tables/r3*/ folder with pages.jsonl
+and tables.db, except this batch and folders whose name ends with _copy, _boxes, uitest or phototest); the report
+lists every refused page with the table it repeats.
+
 Row of pages.jsonl: the fields of pick.row_for without direction_hint (id, source, pdf, page, kind, reason,
 n_tables, rotation, scan, layout_wh, tables_layout, dropped_boxes [], src) plus image, table_dirs {"<k>": "rtl" |
 "ltr" | "unsure"}, table_dir_why {"<k>": [reasons]}, table_inventory {"<k>": inventory row with styled = its
@@ -63,14 +80,16 @@ their cells (median, 90th percentile, max, total).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import filters, r3_export
-from .common import DATA, SOURCES, add_cfg_args, batch_dir, load_cfg, load_pages, read_jsonl, write_jsonl
+from . import filters, pdfnumbers, r3_export
+from .common import DATA, SOURCES, add_cfg_args, batch_dir, load_cfg, load_pages, read_jsonl, to_data_rel, write_jsonl
 from .r3_inventory import OUT, crop_order, page_id
 
 PAGES = DATA / "tables" / "r3" / "pages"
@@ -83,7 +102,13 @@ LTR_SERIAL = {"serial column on the left -> ltr", "serial column (header م/No.)
 DROP = ("tid", "pid", "source", "pdf", "page", "page_id", "group", "sample", "weight", "layout_wh", "seconds",
         "page_seconds", "in_batch1", "in_batch2", "rotation")
 DEFAULTS = {"max_per_pdf": 2, "max_tables_per_page": 3, "max_rows": 45, "max_cols": 14, "max_cells": None,
-            "prefer_cells": None, "serial_ltr_sources": None, "exclude_batches": [], "skip_pages": [], "fallback": {}}
+            "prefer_cells": None, "serial_ltr_sources": None, "exclude_batches": [], "skip_pages": [], "fallback": {},
+            "dedupe_batches": None}
+NOT_DEDUPE = ("_copy", "_boxes", "uitest", "phototest")
+MIN_TOKENS = 8
+MIN_LETTERS = 40
+ARABIC = re.compile(r"[\u0621-\u064a\u0671-\u06d3\ufb50-\ufdff\ufe70-\ufefc]")
+LATIN = re.compile(r"[A-Za-z]")
 KIND_KEYS = ("max_per_pdf", "max_tables_per_page", "max_rows", "max_cols", "max_cells", "prefer_cells")
 
 
@@ -272,6 +297,65 @@ def render(p) -> str | None:
     return None
 
 
+def content_key(words: list[dict]) -> dict:
+    """The content key of a table from the words of its text layer (see the module doc)."""
+    toks = sorted(min(k, k[::-1]) for k in (pdfnumbers.key_of(w["text"]) for w in pdfnumbers.tokens_of(words)) if k)
+    text = "".join(w["text"] for w in words)
+    ar, lat = len(ARABIC.findall(text)), len(LATIN.findall(text))
+    out = {"n_tokens": len(toks), "ar": ar, "lat": lat, "key": None, "why": ""}
+    if len(toks) >= MIN_TOKENS:
+        out["key"] = f"n{len(toks)}:" + hashlib.sha1("|".join(toks).encode()).hexdigest()[:16]
+    elif ar + lat >= MIN_LETTERS:
+        out["key"] = f"n{len(toks)}a{ar}l{lat}:" + hashlib.sha1(f"{'|'.join(toks)}|{ar}|{lat}".encode()).hexdigest()[:16]
+    else:
+        out["why"] = f"fewer than {MIN_TOKENS} numbers and {MIN_LETTERS} letters"
+    return out
+
+
+class Keys:
+    """Content keys of tables, read from the cache file and computed from the PDF when missing (then appended)."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path or OUT / "content_keys.jsonl"
+        self.rows = {self.ident(r["pdf"], r["page"], r["box"]): r for r in read_jsonl(self.path)}
+
+    @staticmethod
+    def ident(pdf: str, page: int, box) -> tuple:
+        return to_data_rel(pdf), page, tuple(round(v, 1) for v in box)
+
+    def of(self, source: str, pdf: str, page: int, k: int, box, layout_wh, scan: bool) -> dict:
+        i = self.ident(pdf, page, box)
+        if i in self.rows:
+            return self.rows[i]
+        if scan:
+            words, why = [], "scan"
+        else:
+            try:
+                words, why = pdfnumbers.read_words(str(DATA / i[0]), page, box, layout_wh)
+            except Exception as e:
+                words, why = [], f"error: {str(e)[:80]}"
+        rec = {"source": source, "pdf": i[0], "page": page, "k": k, "box": list(i[2]),
+               **(content_key(words) if not why else {"n_tokens": 0, "ar": 0, "lat": 0, "key": None, "why": why})}
+        self.rows[i] = rec
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
+
+    def page(self, row: dict) -> list[dict]:
+        """Keys of every table of a pages.jsonl row."""
+        return [self.of(row["source"], row["pdf"], row["page"], k, b, row["layout_wh"], bool(row.get("scan")))
+                for k, b in enumerate(row["tables_layout"])]
+
+
+def dedupe_batches(batch: str, names: list[str] | None) -> list[str]:
+    """The batches whose tables a new pick must not repeat: the setting, or every R3 batch folder (see the doc)."""
+    if names is not None:
+        return [n for n in names if n != batch]
+    return sorted(d.name for d in (DATA / "tables").glob("r3*") if d.is_dir() and d.name != batch and
+                  (d / "pages.jsonl").exists() and (d / "tables.db").exists() and not d.name.endswith(NOT_DEDUPE))
+
+
 def earlier_pages(batch: str, names: list[str]) -> set:
     return {r["id"] for b in {"batch1", *names} - {batch} for r in read_jsonl(DATA / "tables" / b / "pages.jsonl")}
 
@@ -341,6 +425,16 @@ def pick(batch: str, cfg: dict) -> list[dict]:
         static[pid] = why
         if why:
             left[why] += 1
+    keys = Keys()
+    seen: dict[str, str] = {}
+    for b in sorted(set(pc["exclude_batches"]) | set(dedupe_batches(batch, pc["dedupe_batches"])) - {batch}):
+        for row in read_jsonl(DATA / "tables" / b / "pages.jsonl"):
+            if not row.get("tables_layout") or not row.get("layout_wh"):
+                continue
+            for k, kr in enumerate(keys.page(row)):
+                if kr["key"]:
+                    seen.setdefault(kr["key"], f"{b}: {row['id']}_t{k}")
+    refused: list[tuple[str, str]] = []
     taken: dict[str, dict] = {}
     per_pdf: Counter = Counter()
     got: Counter = Counter()
@@ -368,7 +462,16 @@ def pick(batch: str, cfg: dict) -> list[dict]:
             if why:
                 left[why.split(":")[0]] += 1
                 continue
-            taken[pid] = row_for(pool, inv[pid], name, filt, ks, ser)
+            row = row_for(pool, inv[pid], name, filt, ks, ser)
+            mine = [(k, kr["key"]) for k, kr in enumerate(keys.page(row)) if kr["key"]]
+            twin = next(((k, seen[key]) for k, key in mine if key in seen), None)
+            if twin:
+                left["a table repeats one already picked"] += 1
+                refused.append((f"{pid}_t{twin[0]}", twin[1]))
+                continue
+            for k, key in mine:
+                seen.setdefault(key, f"{batch}: {pid}_t{k}")
+            taken[pid] = row
             per_pdf[pdf] += 1
             got[name] += len(ks)
         return got[name] - start
@@ -391,7 +494,7 @@ def pick(batch: str, cfg: dict) -> list[dict]:
             if short <= 0:
                 break
     rows = sorted(taken.values(), key=lambda r: ([k[0] for k in kinds].index(r["kind"]), r["id"]))
-    report(batch, pc, kinds, rows, got, found, moved, left, inv)
+    report(batch, pc, kinds, rows, got, found, moved, left, inv, refused)
     return rows
 
 
@@ -403,7 +506,7 @@ def spread(values: list[int]) -> str:
     return f"median {mid:g}, 90th percentile {v[min(len(v) - 1, int(0.9 * len(v)))]}, max {v[-1]}, total {sum(v)}"
 
 
-def report(batch, pc, kinds, rows, got, found, moved, left, inv) -> None:
+def report(batch, pc, kinds, rows, got, found, moved, left, inv, refused=()) -> None:
     by_kind = Counter(r["kind"] for r in rows)
     tables = [(r, t) for r in rows for t in inv[r["id"]]]
     n_kind_tables = Counter(r["kind"] for r, _ in tables)
@@ -454,6 +557,9 @@ def report(batch, pc, kinds, rows, got, found, moved, left, inv) -> None:
     lines += ["", "Sources: " + ", ".join(f"{s} {n} pages" for s, n in Counter(r["source"] for r in rows).items()),
               "", "Pages left out while picking (counted once per check that refused them):", "",
               "| Why | Pages |", "|---|---|"] + [f"| {k} | {v} |" for k, v in left.most_common()]
+    lines += ["", f"Duplicate guard (content keys, batches {', '.join(dedupe_batches(batch, pc['dedupe_batches'])) or 'none'}"
+              f" and exclude_batches): {len(refused)} pages refused."]
+    lines += [f"- {a} repeats {b}" for a, b in refused]
     (batch_dir(batch) / "pick_report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 

@@ -38,6 +38,12 @@ Also only with decide.pdf_number_rows (R3 batches):
   gets no PDF digits from the grid either: those digits are glyph numbers, so no red "digits" flag, no
   "gemini+pdf" cell and no "matches the PDF digits" rule comes from them (pilot r3p1: 11 false red flags on one
   table).
+Approximate cell boxes (structure.approx_boxes, cellboxes.py; cell field box_how): a local reading from such a box
+may only confirm Gemini, as with local_only_confirm: the cell becomes "vote" when a reading equals Gemini's text after
+normalization, the text stays Gemini's, and a disagreement gives no flag (the box may be off). Only boxes placed from
+PDF evidence (box_how "pdf") confirm, an empty Gemini cell only when the PDF has no word in the box, a filled one only
+when it has one (box_can_confirm); boxes placed by the table model or spaced evenly never confirm. A cell the PDF row check settles takes the PDF token's box in place of
+an approximate one. Grids without box_how (batch 1 and 2) are decided as before.
 """
 from __future__ import annotations
 
@@ -104,6 +110,15 @@ def totals_flags(g: dict) -> list[dict]:
     return flags
 
 
+def box_can_confirm(c: dict, gm: str) -> bool:
+    """An approximate box (structure.approx_boxes) confirms only when it was placed from PDF evidence (box_how
+    "pdf"; boxes placed by the table model or spaced evenly are often on another cell), and then an empty Gemini
+    cell only when the PDF has no word in the box, a filled one only when it has one."""
+    if c.get("box_how") != "pdf" or "box_words" not in c:
+        return False
+    return c["box_words"] == 0 if not gm.strip() else c["box_words"] > 0
+
+
 def pdf_rule(c: dict, opts: dict, d: str | None, reversed_pdf: bool = False) -> tuple[str, str]:
     """T's rule for batch 1: the reading whose digits match the PDF digits under the cell, else Gemini's.
     The PDF digits are compared in one order only, the order this table's text layer uses (reversed_pdf):
@@ -160,8 +175,10 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
             opts = [v for v in [gm] + loc if v is not None]
             if len(opts) == 1:
                 c["text"], c["how"] = gm, "gemini only"
-            elif confirm_only:
+            elif confirm_only or c.get("box_how"):
                 same = any(normalize(v, vcfg) == normalize(gm, vcfg) for v in loc)
+                if c.get("box_how") and not box_can_confirm(c, gm):
+                    same = False
                 c["text"], c["how"] = gm, ("vote" if same else "gemini only")
             else:
                 norm = [normalize(v, vcfg) for v in opts]
@@ -294,8 +311,10 @@ def pdf_number_rows(db: DB, t, g: dict, flags: list, layer: tuple | None = None,
                 continue
         if c.get("how") not in ONE_SOURCE:
             continue
-        if v["verdict"] in ("match", "digits_match", "differs") and not c.get("box"):
+        if v["verdict"] in ("match", "digits_match", "differs") and (not c.get("box") or c.get("box_how")):
             c["box"] = v["box"]
+            c.pop("box_how", None)
+            c.pop("box_words", None)
         if v["verdict"] == "match":
             c["how"] = "gemini+pdf row"
         elif v["verdict"] == "digits_match":

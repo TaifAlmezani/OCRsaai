@@ -11,7 +11,11 @@ the HTML's, row_header and totals_row are true or false; labeller differs from c
 eval; label_method and capture are values the request lists; languages, when present, is a list; conditions, when
 present, is a list of strings, and it is required (may be empty) on a phone_photo row; any "<img" is a figure tag
 of the pattern in 1.1. Over all rows: no group on both sides of the split, no two rows with the same
-image bytes. Near-duplicate images (dHash within 4 bits) are listed as warnings only.
+image bytes. The same table must not be on both sides of the split either (the receiver runs near-duplicate checks):
+two rows with the same text, or the same content key (r3_pick.content_key on the label's cell words: the sorted
+number tokens when there are 8 or more, else with the Arabic and Latin letter counts when there are 40 letters or
+more, else no key), or near-duplicate images (dHash within 4 bits) are an error when their splits differ and a
+warning when they are on the same side.
 
 The quota part counts the rows against R3 (b) and (d): total, left to right, eval with a second checker, spans or
 several header rows, row-header column, totals row, capture mix, tables per source, groups per split. Spans and
@@ -34,6 +38,7 @@ import cv2
 
 from . import r3_format
 from .r3_export import REHEARSAL, dhash
+from .r3_pick import content_key
 
 REQUIRED = ["id", "image", "text", "language", "source", "licence", "labeller", "checked_by", "label_method",
             "group", "split", "capture", "doc_type", "tables"]
@@ -119,6 +124,44 @@ def check_row(r: dict, root: Path) -> tuple[list[str], dict | None]:
     return bad, g
 
 
+def label_key(text: str) -> str | None:
+    """The content key of a row's label: its cell texts split into words."""
+    g = r3_format.from_html(text or "")
+    return content_key([{"text": w} for c in g["cells"] for w in (c.get("text") or "").split()])["key"]
+
+
+def twins(rows: list[dict], dh: dict) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Pairs of rows that hold the same table: (id, other id, how) for pairs on different sides of the split, and
+    warnings for pairs on the same side."""
+    by_text, by_key = defaultdict(list), defaultdict(list)
+    side = {str(r.get("id")): r.get("split") for r in rows}
+    for r in rows:
+        rid = str(r.get("id"))
+        if isinstance(r.get("text"), str) and r["text"]:
+            by_text[r["text"]].append(rid)
+            k = label_key(r["text"])
+            if k:
+                by_key[k].append(rid)
+    pairs = set()
+    for how, groups in (("the same text", by_text.values()), ("the same numbers (content key)", by_key.values())):
+        for ids in groups:
+            for i, x in enumerate(ids):
+                for y in ids[i + 1:]:
+                    pairs.add((x, y, how))
+    keys = sorted(dh)
+    for i, x in enumerate(keys):
+        for y in keys[i + 1:]:
+            if bin(dh[x] ^ dh[y]).count("1") <= 4:
+                pairs.add((x, y, "images that look alike (dHash)"))
+    bad, warn = [], []
+    for x, y, how in sorted(pairs):
+        if side.get(x) != side.get(y):
+            bad.append((x, y, how))
+        else:
+            warn.append(f"{x} and {y} have {how}, both {side.get(x)}")
+    return bad, warn
+
+
 def line(name: str, n: int, total: int | None, minimum, target) -> str:
     share = f"{100 * n / total:.1f}%" if total else ""
     return f"| {name} | {n} | {share} | {minimum} | {target} |"
@@ -154,7 +197,7 @@ def main() -> None:
     for r in rows:
         if len(sides[r.get("group")]) > 1:
             fails[str(r.get("id"))].append(f"group {r.get('group')} is on both sides of the split")
-    sha, dh, warn = defaultdict(list), {}, []
+    sha, dh = defaultdict(list), {}
     for r in rows:
         p = root / str(r.get("image"))
         if p.is_file():
@@ -166,11 +209,10 @@ def main() -> None:
         if len(same) > 1:
             for k in same:
                 fails[k].append(f"same image as {', '.join(x for x in same if x != k)}")
-    keys = sorted(dh)
-    for i, x in enumerate(keys):
-        for y in keys[i + 1:]:
-            if bin(dh[x] ^ dh[y]).count("1") <= 4:
-                warn.append(f"{x} and {y} look alike (dHash)")
+    bad, warn = twins(rows, dh)
+    for x, y, how in bad:
+        fails[x].append(f"{how} as {y}, which is on the other side of the split")
+        fails[y].append(f"{how} as {x}, which is on the other side of the split")
     failed = {k: v for k, v in fails.items() if v}
 
     n = len(rows)

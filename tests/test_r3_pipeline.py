@@ -614,3 +614,49 @@ def test_review_mirror_default_false_and_check_edit(data, monkeypatch):
     old = {**g, "mirror": False}
     assert r3_review.check_edits(old, {**g, "mirror": True}) == \
         [{"r": None, "c": None, "field": "mirror", "old": False, "new": True}]
+
+
+def test_content_key_rules():
+    nums = ["1,250", "3.5", "980", "12", "7", "44", "(5)", "2021"]
+    k = r3_pick.content_key([{"text": t} for t in nums + ["السكان"]])
+    assert k["key"].startswith("n8:") and k["n_tokens"] == 8
+    back = r3_pick.content_key([{"text": t[::-1].translate(str.maketrans("()", ")("))} for t in reversed(nums)])
+    assert back["key"] == k["key"]
+    assert r3_pick.content_key([{"text": t} for t in nums[:-1] + ["2022"]])["key"] != k["key"]
+    few = r3_pick.content_key([{"text": "12"}, {"text": "إعلان " * 10}])
+    assert few["key"].startswith("n1a50l0:") and few["ar"] == 50
+    assert r3_pick.content_key([{"text": "12"}, {"text": "نص"}])["key"] is None
+
+
+def keyed(pool, rows):
+    out = pool / "tables" / "r3" / "inventory" / "content_keys.jsonl"
+    common.write_jsonl(out, [{"source": "gastat", "pdf": f"gastat/raw/{n}.pdf", "page": 1, "k": k, "box": box,
+                              "key": key, "n_tokens": 9, "ar": 0, "lat": 0, "why": ""} for n, k, box, key in rows])
+
+
+def test_r3_pick_refuses_a_table_picked_before(pool):
+    keyed(pool, [("a", 0, [10, 10, 90, 60], "n9:same"), ("b", 0, [10, 10, 90, 60], "n9:same"),
+                 ("z", 0, [5, 5, 50, 50], "n9:old")])
+    rows = {r["id"] for r in r3_pick.pick("rp", pick_cfg())}
+    assert "gastat__a_p0001" in rows and "gastat__b_p0001" not in rows
+    rep = (common.batch_dir("rp") / "pick_report.md").read_text()
+    assert "- gastat__b_p0001_t0 repeats rp: gastat__a_p0001_t0" in rep and "1 pages refused" in rep
+    old = common.batch_dir("r3old")
+    common.write_jsonl(old / "pages.jsonl", [{"id": "gastat__z_p0001", "source": "gastat", "pdf": "gastat/raw/z.pdf",
+                                              "page": 1, "layout_wh": [100, 140], "tables_layout": [[5, 5, 50, 50]]}])
+    (old / "tables.db").write_bytes(b"")
+    common.batch_dir("r3old_copy")
+    assert r3_pick.dedupe_batches("rp", None) == ["r3old"] and r3_pick.dedupe_batches("rp", ["rp", "x"]) == ["x"]
+    keyed(pool, [("a", 0, [10, 10, 90, 60], "n9:old"), ("z", 0, [5, 5, 50, 50], "n9:old")])
+    rows = {r["id"] for r in r3_pick.pick("rp", pick_cfg())}
+    assert "gastat__a_p0001" not in rows
+    assert "- gastat__a_p0001_t0 repeats r3old: gastat__z_p0001_t0" in \
+        (common.batch_dir("rp") / "pick_report.md").read_text()
+    assert "gastat__a_p0001" in {r["id"] for r in r3_pick.pick("rp", pick_cfg(dedupe_batches=[]))}
+
+
+def test_r3_pick_computes_and_caches_keys_of_scans(pool):
+    k = r3_pick.Keys()
+    rec = k.of("ummalqura", "ummalqura/raw/u.pdf", 1, 0, [10, 10, 90, 40], [100, 140], True)
+    assert rec["key"] is None and rec["why"] == "scan"
+    assert r3_pick.Keys().rows[r3_pick.Keys.ident("ummalqura/raw/u.pdf", 1, [10, 10, 90, 40])]["why"] == "scan"

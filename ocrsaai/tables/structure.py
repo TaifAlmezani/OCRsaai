@@ -24,6 +24,12 @@ cells.py and decide.py look up by slot stay in the chosen order. The grid's dir 
 pages keep "rtl" or null), and it keeps Gemini's cell lines and caption when Gemini's text is used.
 A table Gemini read with the shortened-tatweel retry (gemini.py, result field retry: "char_loop") whose text has ـ
 gets the flag TATWEEL_FLAG, so the reviewer checks the stretched words; results without that field get nothing.
+structure.approx_boxes (default false; batch 1 and 2 ran without it): after the vote, every cell of the chosen
+grid without an exact box gets an approximate one from the PDF words, number tokens and rules and the table model
+(cellboxes.py; cell fields box, box_how, box_words). When the boxes came from a grid that does not agree
+(box_agrees False) they are dropped first, since they were matched by slot and may cover another cell. It runs in
+main() after decide(), because it needs the PDF page and the crop size; decide() stays a pure function of the
+source grids. The counts are kept as "boxes" in the result.
 Writes source "structure": {dir, grid (with text from Gemini where it fits, cell boxes in crop pixels),
 agree, sources, flags}; table status -> "structured" or "needs_qwen".
 """
@@ -32,7 +38,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from . import grid
+from . import cellboxes, grid
 from .common import add_cfg_args, batch_dir, load_cfg
 from .db import DB
 from .pdfgrid import table_hint
@@ -127,6 +133,7 @@ def boxes_onto(target: dict, donor: dict | None) -> dict:
 
 QWEN = True        # qwen.enabled: ask Qwen when the others do not settle the grid (batch 1 ran without it)
 QWEN_SCANS = True  # qwen.scans: also on scans, where only Gemini and the table model exist
+APPROX = False     # structure.approx_boxes: approximate boxes for cells no agreeing grid gives a box (cellboxes.py)
 TATWEEL_FLAG = "tatweel: read with the shortened-tatweel retry; check stretched words"
 
 
@@ -257,10 +264,11 @@ def main() -> None:
     add_cfg_args(ap)
     a = ap.parse_args()
     cfg = load_cfg(a.batch, a.sets)
-    global QWEN, QWEN_SCANS, AGREE
+    global QWEN, QWEN_SCANS, AGREE, APPROX
     QWEN = cfg["qwen"]["enabled"] and not a.no_qwen
     QWEN_SCANS = cfg["qwen"]["scans"]
     AGREE = cfg["structure"]["agree"]
+    APPROX = bool(cfg["structure"].get("approx_boxes", False))
     db = DB(batch_dir(a.batch) / "tables.db")
     stats: dict = {}
     for t in db.tables():
@@ -280,6 +288,13 @@ def main() -> None:
                 src[name] = to_crop_boxes(g, box, scale, t["rotation"] or 0, rtl) if name == "pdfgrid" else g
         d = decide(t, rec, src, qwen_tried=db.get(t["id"], "qwen") is not None)
         d["flags"] = d.get("flags", []) + retry_flags(db.get(t["id"], "gemini"))
+        if APPROX and d["status"] == "structured":
+            size = json.loads(db.page(t["page"])["size"])
+            w, h = (box[2] - box[0]) * scale, (box[3] - box[1]) * scale
+            if (t["rotation"] or 0) in (90, 270):
+                w, h = h, w
+            d["boxes"] = cellboxes.fill(d["grid"], (w, h), cellboxes.table_evidence(db, t, rec, size),
+                                        src.get("tsr"), box, scale)
         pr = db.get(t["id"], "pdfgrid")
         if own is not None and d.get("dir") and pr and pr["ok"] and pr["data"] and \
                 ("rtl" if pr["data"].get("dir") == "rtl" else "ltr") != d["dir"]:

@@ -125,12 +125,10 @@ def test_split_of_stable_and_near_quarter(tmp_path):
 
 def good_row(tmp_path, rid="R3_a_t0", split="train", group="gastat:aaa"):
     (tmp_path / "images").mkdir(exist_ok=True)
-    img = np.full((20, 30, 3), 255, np.uint8)
-    x = sum(map(ord, rid)) % 20
-    img[5:15, x:x + 6] = 0
+    img = np.random.default_rng(sum(map(ord, rid))).integers(0, 255, (20, 30, 3), dtype=np.uint8)
     cv2.imwrite(str(tmp_path / "images" / f"{rid}.png"), img)
     return {"id": rid, "image": f"images/{rid}.png",
-            "text": '<table dir="ltr"><thead><tr><th>a</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>',
+            "text": f'<table dir="ltr"><thead><tr><th>a</th></tr></thead><tbody><tr><td>{rid}</td></tr></tbody></table>',
             "language": "ar", "source": "gastat; PDF aaa.pdf; page 1", "licence": "GASTAT", "labeller": "L01",
             "checked_by": None if split == "train" else "C01", "label_method": "model+person", "group": group,
             "split": split, "capture": "digital", "doc_type": "table_crop",
@@ -199,6 +197,30 @@ def test_check_folder(tmp_path, monkeypatch):
     assert code == 1 and "same image as" in rep
     code, rep = run_check(tmp_path, rows + ["{not json"], monkeypatch)
     assert code == 1 and "line 3: not JSON" in rep
+
+
+NUMS = "".join(f"<tr><td>{n}</td></tr>" for n in ("1,250", "3.5", "980", "12", "7", "44", "(5)", "2021"))
+
+
+def test_check_same_table_across_the_split(tmp_path, monkeypatch):
+    a = {**good_row(tmp_path, "R3_a_t0"), "text": f'<table dir="ltr"><tbody>{NUMS}</tbody></table>'}
+    b = {**good_row(tmp_path, "R3_b_t0", "eval", "gastat:bbb"),
+         "text": f'<table dir="ltr"><tbody><tr><td>x</td></tr>{NUMS}</tbody></table>'}
+    code, rep = run_check(tmp_path, [a, b], monkeypatch)
+    assert code == 1 and "R3_a_t0: the same numbers (content key) as R3_b_t0, which is on the other side" in rep
+    c = {**good_row(tmp_path, "R3_c_t0"), "text": a["text"]}
+    code, rep = run_check(tmp_path, [a, c], monkeypatch)
+    assert code == 0 and "R3_a_t0 and R3_c_t0 have the same text, both train" in rep
+    d = {**good_row(tmp_path, "R3_d_t0", "eval", "gastat:ddd"), "text": a["text"]}
+    code, rep = run_check(tmp_path, [a, d], monkeypatch)
+    assert code == 1 and "the same text as R3_d_t0" in rep
+    e = good_row(tmp_path, "R3_e_t0", "eval", "gastat:eee")
+    img = cv2.imread(str(tmp_path / "images" / "R3_a_t0.png"))
+    img[0, 0] = 255 - img[0, 0]
+    cv2.imwrite(str(tmp_path / "images" / "R3_e_t0.png"), img)
+    code, rep = run_check(tmp_path, [good_row(tmp_path, "R3_a_t0"), e], monkeypatch)
+    assert code == 1 and "images that look alike (dHash) as R3_e_t0" in rep
+    assert r3_check.label_key('<table dir="ltr"><tbody><tr><td>1</td></tr></tbody></table>') is None
 
 
 def test_group_of_series_issue_and_fallback(tmp_path, monkeypatch):
