@@ -17,6 +17,23 @@ after the first is sent with the table's header rows on top for context, and Gem
 rows below them. The bands are joined into one grid; a band whose width differs is listed in the problems.
 The first (looping) answer is kept as source "gemini_loop" so its cost still counts.
 
+Answer length cap: a whole-table call asks for at most cells x gemini.tokens_per_cell + gemini.tokens_base
+tokens, kept between gemini.min_tokens and gemini.max_tokens; cells is the larger cell count of the PDF grid and
+the table model's grid. A table with neither gets gemini.max_tokens. With min_tokens = max_tokens (tables.yaml,
+batch 1 and 2) every call asks for max_tokens as before. Band calls keep their own cap.
+
+Character loops (gemini.char_loop_run > 0; 0 keeps the old handling): an answer in which one character repeats
+char_loop_run times in a row (a stretched word written with hundreds of tatweel ـ, dot or dash leaders), or that
+stops at the cap with no </table>, is error "char_loop" (raw cut to 4,000 characters, the character and its run
+length). It is kept as source "gemini_charloop" so its cost still counts, and the table is read once more, whole,
+with the same prompt plus RETRY_LINE and the same cap. That answer stores retry: "char_loop"; the structure step
+flags such a table when its text has ـ. A retry that loops again is stored as error "char_loop" under "gemini" and
+is never called again; the table goes to review without a Gemini answer. A re-run sends a table whose stored
+answer is no_table with finish "length" (made before this check existed) straight to the retry, moving that
+answer to "gemini_charloop", and a table with a "gemini_charloop" answer but no good "gemini" one (the retry hit
+the budget stop or a network error) to the retry as well. The retry line is only in the retry: it is a labelling
+choice (one ـ per stretch, leaders as three characters) not made for the normal prompt.
+
 Prompt r3 (gemini.prompt_version: r3, set only by R3 batches) asks for the format of the data request (DATA_REQUEST
 v6.2, 1.2): dir="rtl" or dir="ltr" always, from the layout; row-label cells in the body are <th>; <br> between
 the printed lines of a cell; <caption> only for a title printed attached to the table. Its answers are read with
@@ -87,6 +104,8 @@ BAND_PLAIN = "\n\nThis image is a band of rows cut from a longer table. Write on
 BAND_PLAIN_R3 = "\n\nThis image is a band of rows cut from a longer table. Write only the rows you see, in <tbody>. Write no caption."
 PROMPTS = {"t1": PROMPT, "t2": PROMPT + NOT_TABLE_RULE, "r3": PROMPT_R3}
 R3_PROMPTS = {"r3"}
+RETRY_LINE = ("\nA word printed stretched (tatweel ـ) is written with one ـ at the place of the stretch, never more. "
+              "Dot or dash leaders are written as three characters.")
 
 
 def parse(h: str, prompt_version: str) -> dict:
@@ -160,17 +179,59 @@ def is_not_table(text: str) -> bool:
     return "<not_table" in (text or "") and not grid.extract_table(text)
 
 
-async def read_whole(caller: Caller, db: DB, t, prompt_version: str) -> None:
+def grid_cells(db: DB, tid: str, source: str) -> int:
+    r = db.get(tid, source)
+    if not (r and r["ok"] and r["data"]):
+        return 0
+    return len((r["data"]["grid"] if "grid" in r["data"] else r["data"])["cells"])
+
+
+def token_cap(db: DB, t, gcfg: dict) -> int:
+    n = max(grid_cells(db, t["id"], s) for s in ("pdfgrid", "tsr"))
+    if not n:
+        return gcfg["max_tokens"]
+    return int(min(gcfg["max_tokens"], max(gcfg["min_tokens"], n * gcfg["tokens_per_cell"] + gcfg["tokens_base"])))
+
+
+def char_run(text: str) -> tuple[str, int]:
+    """The longest run of one repeated character: (character, length)."""
+    best = ("", 0)
+    for m in re.finditer(r"(.)\1*", text or "", re.S):
+        if len(m.group(0)) > best[1]:
+            best = (m.group(1), len(m.group(0)))
+    return best
+
+
+def char_loop(text: str, finish: str | None, run_len: int) -> dict | None:
+    """{"char", "run"} when the answer is a character loop, else None (always None when run_len is 0)."""
+    if run_len <= 0:
+        return None
+    ch, n = char_run(text)
+    if n >= run_len or (finish == "length" and not re.search(r"</table\s*>", text or "", re.I)):
+        return {"char": ch, "run": n}
+    return None
+
+
+async def read_whole(caller: Caller, db: DB, t, prompt_version: str, retry: bool = False) -> None:
     t0 = time.time()
-    a = await caller.ask(PROMPTS[prompt_version], data_url(t["crop"]))
+    cap = token_cap(db, t, caller.cfg)
+    a = await caller.ask(PROMPTS[prompt_version] + (RETRY_LINE if retry else ""), data_url(t["crop"]), max_tokens=cap)
+    tag = {"retry": "char_loop"} if retry else {}
     if "error" in a:
-        db.put(t["id"], "gemini", False, None, error=a["error"], usd=a["usd"], seconds=time.time() - t0)
+        db.put(t["id"], "gemini", False, tag or None, error=a["error"], usd=a["usd"], seconds=time.time() - t0)
         return
     meta = {"finish": a["finish"], "model": caller.cfg["model"], "prompt": prompt_version,
-            "effort": caller.cfg["effort"], "usage": a["usage"]}
+            "effort": caller.cfg["effort"], "usage": a["usage"], "max_tokens": cap, **tag}
     if is_not_table(a["text"]):
         db.put(t["id"], "gemini", False, {"raw": a["text"][:200], **meta}, error="not_table", usd=a["usd"],
                seconds=time.time() - t0)
+        return
+    run = char_loop(a["text"], a["finish"], caller.cfg["char_loop_run"])
+    if run:
+        db.put(t["id"], "gemini" if retry else "gemini_charloop", False, {"raw": a["text"][:4000], **meta, **run},
+               error="char_loop", usd=a["usd"], seconds=time.time() - t0)
+        if not retry:
+            await read_whole(caller, db, t, prompt_version, retry=True)
         return
     h = grid.extract_table(a["text"])
     if not h:
@@ -181,6 +242,20 @@ async def read_whole(caller: Caller, db: DB, t, prompt_version: str) -> None:
     loop = a["finish"] == "length" or grid.repeated_rows(g)
     db.put(t["id"], "gemini", not loop, {"html": h, "grid": g, **meta}, error="loop" if loop else "",
            usd=a["usd"], seconds=time.time() - t0)
+
+
+def cut_no_table(r: dict | None) -> bool:
+    """A stored no_table answer that stopped at the cap: a character loop stored before char_loop existed."""
+    return bool(r and r["error"] == "no_table" and (r["data"] or {}).get("finish") == "length")
+
+
+async def read_retry(caller: Caller, db: DB, t, prompt_version: str) -> None:
+    r = db.get(t["id"], "gemini")
+    if cut_no_table(r):
+        ch, n = char_run(r["data"].get("raw", ""))
+        db.put(t["id"], "gemini_charloop", False, {**r["data"], "char": ch, "run": n}, error="char_loop",
+               usd=r["usd"], seconds=r["seconds"])
+    await read_whole(caller, db, t, prompt_version, retry=True)
 
 
 def row_edges(db: DB, t, img_h: int) -> list[float]:
@@ -308,25 +383,35 @@ async def run(batch: str, cfg: dict, only: list[str], limit: int) -> None:
     db = DB(batch_dir(batch) / "tables.db")
     keep = {gcfg["prompt_version"], *gcfg.get("reuse_prompt_versions", [])}
     rows = [t for t in db.tables() if (not only or t["id"] in only) and t["status"] not in ("skipped", "not_table")]
-    whole, banded = [], []
+    chars = gcfg["char_loop_run"] > 0
+    whole, retry, banded = [], [], []
     for t in rows:
         r = db.get(t["id"], "gemini")
         d = (r or {}).get("data") or {}
         if r and d.get("prompt") in keep and (r["ok"] or r["error"] in ("not_table",)):
             continue
+        first = db.get(t["id"], "gemini_charloop") if chars else None
+        if r and r["error"] == "char_loop" and d.get("prompt") in keep:
+            continue  # the retry looped too: goes to review without a Gemini answer
         if r and r["error"] == "loop" and not d.get("banded"):
             banded.append(t)
         elif r and r["error"] == "loop":
             continue  # banded read loops too: goes to review flagged
+        elif chars and cut_no_table(r) and d.get("prompt") in keep:
+            retry.append(t)
         elif pdf_rows(db, t["id"]) >= bcfg["min_rows"]:
             banded.append(t)
+        elif first and (first["data"] or {}).get("prompt") in keep:
+            retry.append(t)
         else:
             whole.append(t)
     if limit:
-        whole, banded = whole[:limit], banded[:max(0, limit - len(whole))]
+        whole = whole[:limit]
+        retry = retry[:max(0, limit - len(whole))]
+        banded = banded[:max(0, limit - len(whole) - len(retry))]
     budget = Budget(db, gcfg["budget_usd"])
-    log.info("gemini: %d tables to read whole, %d in bands, %.2f USD spent so far, budget %.2f",
-             len(whole), len(banded), budget.spent, gcfg["budget_usd"])
+    log.info("gemini: %d tables to read whole, %d character-loop retries, %d in bands, %.2f USD spent so far, "
+             "budget %.2f", len(whole), len(retry), len(banded), budget.spent, gcfg["budget_usd"])
     headers = {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}", "X-Title": "ocrsaai-tables"}
     sem = asyncio.Semaphore(gcfg["concurrency"])
     pv = gcfg["prompt_version"]
@@ -339,9 +424,10 @@ async def run(batch: str, cfg: dict, only: list[str], limit: int) -> None:
 
     async with httpx.AsyncClient(timeout=600, headers=headers) as client:
         caller = Caller(client, sem, budget, gcfg)
-        await asyncio.gather(*(safe(read_whole(caller, db, t, pv), t) for t in whole))
+        await asyncio.gather(*(safe(read_whole(caller, db, t, pv), t) for t in whole),
+                             *(safe(read_retry(caller, db, t, pv), t) for t in retry))
         # tables that looped just now get their banded read in the same run
-        banded += [t for t in whole if (db.get(t["id"], "gemini") or {}).get("error") == "loop"]
+        banded += [t for t in whole + retry if (db.get(t["id"], "gemini") or {}).get("error") == "loop"]
         await asyncio.gather(*(safe(read_banded(caller, db, t, pv, bcfg["rows_per_band"]), t) for t in banded))
     n_not = 0
     for t in rows:
@@ -351,8 +437,9 @@ async def run(batch: str, cfg: dict, only: list[str], limit: int) -> None:
             if t["status"] not in ("reviewed", "auto_ok"):
                 db.set_table(t["id"], status="not_table", error="Gemini: not a table (chart, map or diagram)")
     n_ok = sum(1 for t in rows if db.done(t["id"], "gemini"))
-    log.info("gemini: %d of %d tables read, %d not tables, %.2f USD spent in total", n_ok, len(rows), n_not,
-             budget.spent)
+    n_char = sum(1 for t in rows if (db.get(t["id"], "gemini") or {}).get("error") == "char_loop")
+    log.info("gemini: %d of %d tables read, %d not tables, %d character loops after the retry, %.2f USD spent in "
+             "total", n_ok, len(rows), n_not, n_char, budget.spent)
 
 
 def main() -> None:

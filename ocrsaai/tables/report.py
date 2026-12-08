@@ -67,7 +67,9 @@ def build(batch: str) -> str:
     out += ["", f"Qwen asked on {qwen_asked} tables ({qwen_ok} usable answers). Gemini read {banded} tables in bands of rows.", ""]
     total = sum(how.values()) or 1
     labels = {"gemini+pdf": "Gemini matches the PDF digits", "vote": "two or more readers agree",
-              "gemini only": "Gemini only (no second reading)", "unsure": "readers disagree (yellow)"}
+              "gemini only": "Gemini only (no second reading)", "unsure": "readers disagree (yellow)",
+              "gemini+pdf row": "Gemini matches the PDF number in its row (digits and form)",
+              "gemini+pdf row (digits)": "Gemini matches the PDF digits in its row, printed form differs (blue)"}
     out += table(["Cells settled by", "Cells", "Share"],
                  [(labels.get(k, k), v, f"{100 * v / total:.1f}%") for k, v in how.most_common()])
     fnames = {"cell": "yellow: readers disagree", "digits": "red: digits differ from the PDF",

@@ -22,6 +22,8 @@ dir, the table model (left to right) when the choice is rtl, and the PDF grid by
 (grid.dir); when that differs, the stored pdfgrid result is replaced by its mirror, so the PDF digits that
 cells.py and decide.py look up by slot stay in the chosen order. The grid's dir is then "rtl" or "ltr" (old
 pages keep "rtl" or null), and it keeps Gemini's cell lines and caption when Gemini's text is used.
+A table Gemini read with the shortened-tatweel retry (gemini.py, result field retry: "char_loop") whose text has ـ
+gets the flag TATWEEL_FLAG, so the reviewer checks the stretched words; results without that field get nothing.
 Writes source "structure": {dir, grid (with text from Gemini where it fits, cell boxes in crop pixels),
 agree, sources, flags}; table status -> "structured" or "needs_qwen".
 """
@@ -125,6 +127,13 @@ def boxes_onto(target: dict, donor: dict | None) -> dict:
 
 QWEN = True        # qwen.enabled: ask Qwen when the others do not settle the grid (batch 1 ran without it)
 QWEN_SCANS = True  # qwen.scans: also on scans, where only Gemini and the table model exist
+TATWEEL_FLAG = "tatweel: read with the shortened-tatweel retry; check stretched words"
+
+
+def retry_flags(r: dict | None) -> list[str]:
+    """The flag of a Gemini answer made by the character-loop retry that has tatweel in its text."""
+    d = r["data"] if r and r["ok"] and r["data"] else {}
+    return [TATWEEL_FLAG] if d.get("retry") == "char_loop" and "ـ" in d.get("html", "") else []
 
 
 def own_hint(rec: dict, t) -> str | None:
@@ -270,6 +279,7 @@ def main() -> None:
                 rtl = g.get("dir") == "rtl" if own is not None else table_hint(rec, t["k"]) != "ltr"
                 src[name] = to_crop_boxes(g, box, scale, t["rotation"] or 0, rtl) if name == "pdfgrid" else g
         d = decide(t, rec, src, qwen_tried=db.get(t["id"], "qwen") is not None)
+        d["flags"] = d.get("flags", []) + retry_flags(db.get(t["id"], "gemini"))
         pr = db.get(t["id"], "pdfgrid")
         if own is not None and d.get("dir") and pr and pr["ok"] and pr["data"] and \
                 ("rtl" if pr["data"].get("dir") == "rtl" else "ltr") != d["dir"]:

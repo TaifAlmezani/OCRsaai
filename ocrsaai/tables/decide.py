@@ -14,6 +14,15 @@ review.sample_pages fully accepted pages, picked at random, go back to review as
 Person-reviewed tables are never touched.
 Cell lines (R3 prompt): a cell whose final text is not Gemini's text loses Gemini's lines (the reviewer adds the
 breaks again); the table's caption is kept. A table with no flag at all is accepted only by accept.all_agree.
+decide.pdf_number_rows (default false; batch 1 and 2 ran without it): number cells are also checked against the
+PDF text layer row by row with no grid (pdfnumbers.py), and every number cell it looked at keeps its verdict in
+cell["pdf_row"]. A cell the steps above left with one source ("gemini only", "unsure", or the rule falling back to
+Gemini) is then settled by it: "match" -> how "gemini+pdf row" (and the PDF token's box when the cell has none);
+"digits_match" -> how "gemini+pdf row (digits)" and a soft flag "form" whose choice is the printed form of the PDF;
+"differs" -> a red "digits" flag whose choice is the PDF number (unless the grid check flagged the cell already),
+the text stays Gemini's (no reading matches the PDF); "unmatched" -> no change. Cells settled with two sources keep
+their result. The table result keeps the check's counts as "pdf_rows", and the gemini_only note counts only the
+cells still read by Gemini alone, split into numbers, text and empty cells.
 """
 from __future__ import annotations
 
@@ -28,13 +37,14 @@ import yaml
 
 from ocrsaai.textnorm import normalize
 
-from . import grid
+from . import grid, pdfnumbers
 from .cells import NUMERIC, pdf_digits, settled_without_gpu
 from .common import REPO, add_cfg_args, batch_dir, load_cfg
 from .db import DB
 from .pdftext import AR_DIGITS, digits_key
 
 RISKY = re.compile(r"[()%\-–—−٫٬]|\.\.")
+ONE_SOURCE = ("gemini only", "unsure", "rule: Gemini (no reading matches the PDF)")
 TOTAL = re.compile(r"إجمالي|الإجمالي|المجموع|الجملة|Total|TOTAL", re.I)
 
 
@@ -153,9 +163,17 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
             del c["lines"]
         if RISKY.search(c["text"] or ""):
             c["risky"] = True
-    only = sum(1 for c in g["cells"] if c.get("how") == "gemini only")
-    if only:
-        flags.append({"kind": "gemini_only", "note": f"{only} cells were read by Gemini only: compare them with the scan"})
+    rows = pdf_number_rows(db, t, g, flags) if dcfg.get("pdf_number_rows") else None
+    only = [c for c in g["cells"] if c.get("how") == "gemini only"]
+    if only and rows is None:
+        flags.append({"kind": "gemini_only",
+                      "note": f"{len(only)} cells were read by Gemini only: compare them with the scan"})
+    elif only:
+        num = sum(1 for c in only if c["text"].strip() and NUMERIC.match(c["text"]))
+        empty = sum(1 for c in only if not c["text"].strip())
+        flags.append({"kind": "gemini_only", "note": f"{len(only)} cells were read by Gemini only ({num} numbers, "
+                                                     f"{len(only) - num - empty} text, {empty} empty): compare them "
+                                                     "with the scan"})
     flags += totals_flags(g)
     kinds = {f["kind"] for f in flags}
     strong = kinds & {"cell", "digits", "total", "structure"}
@@ -170,8 +188,39 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
             accept = " + ".join(x for x, k in (("Gemini-only cells, nothing else flagged", "gemini_only"),
                                                  ("disputed cells settled by the PDF-then-Gemini rule", "rule"))
                                 if k in kinds) or "all sources agree"
-    return {"grid": g, "flags": flags, "clean": not strong, "accept": accept, "dir": s.get("dir"),
-            "support": s.get("support"), "agree": s.get("agree")}
+    out = {"grid": g, "flags": flags, "clean": not strong, "accept": accept, "dir": s.get("dir"),
+           "support": s.get("support"), "agree": s.get("agree")}
+    if rows is not None:
+        out["pdf_rows"] = rows
+    return out
+
+
+def pdf_number_rows(db: DB, t, g: dict, flags: list) -> dict:
+    """The row check of pdfnumbers.py applied to the decided grid (see the module doc of this file)."""
+    r = pdfnumbers.check_table(db, t, g)
+    settled = Counter()
+    for c in g["cells"]:
+        v = r["cells"].get((c["r"], c["c"]))
+        if v is None:
+            continue
+        c["pdf_row"] = {k: v[k] for k in ("verdict", "why", "pdf", "pdf_form", "box") if k in v}
+        if c.get("how") not in ONE_SOURCE:
+            continue
+        if v["verdict"] in ("match", "digits_match", "differs") and not c.get("box"):
+            c["box"] = v["box"]
+        if v["verdict"] == "match":
+            c["how"] = "gemini+pdf row"
+        elif v["verdict"] == "digits_match":
+            c["how"] = "gemini+pdf row (digits)"
+            flags.append({"r": c["r"], "c": c["c"], "kind": "form", "note": f"PDF prints {v['pdf_form']}",
+                          "choice": v["pdf_form"]})
+        elif v["verdict"] == "differs" and not any(f.get("kind") == "digits" and (f.get("r"), f.get("c")) ==
+                                                   (c["r"], c["c"]) for f in flags):
+            flags.append({"r": c["r"], "c": c["c"], "kind": "digits",
+                          "note": f"PDF digits in this row: {v['pdf_form']}", "choice": v["pdf_form"]})
+        settled[v["verdict"]] += 1
+    return {"ran": r["ran"], "reason": r["reason"], "order": r.get("order"), "counts": r["counts"],
+            "one_source": dict(settled), "pdf_rows_left": r.get("pdf_rows_left", [])}
 
 
 def main() -> None:

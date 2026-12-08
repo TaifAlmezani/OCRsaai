@@ -6,7 +6,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root { --bg:#f5f6f8; --panel:#fff; --ink:#1b2330; --ink2:#5a6474; --rule:#d8dde5; --accent:#2b59c3;
-  --flag:#fff3bf; --bad:#ffd9d3; --badink:#a3271a; --ok:#e3f4ea; --sel:#2b59c3; --second:#efe6ff; }
+  --flag:#fff3bf; --bad:#ffd9d3; --badink:#a3271a; --ok:#e3f4ea; --sel:#2b59c3; --second:#efe6ff;
+  --conf:#e6f5e9; --form:#dcebfb; }
 * { box-sizing: border-box; }
 body { margin:0; font: 14px/1.5 "Segoe UI", Tahoma, system-ui, sans-serif; background:var(--bg); color:var(--ink); }
 header { display:flex; gap:16px; align-items:center; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--rule); position:sticky; top:0; z-index:5; flex-wrap:wrap; }
@@ -35,6 +36,8 @@ table.g { border-collapse:collapse; font-size:14px; font-variant-numeric: tabula
 table.g td, table.g th { border:1px solid var(--rule); padding:4px 8px; min-width:40px; vertical-align:middle; unicode-bidi: plaintext; white-space: pre-wrap; }
 table.g th { background:#eef1f6; font-weight:600; }
 table.g tr.colnum td { border:none; padding:0 4px; font-size:11px; color:var(--ink2); text-align:center; background:var(--bg); }
+table.g .conf { background:var(--conf); }
+table.g .f-form, table.g .formq { background:var(--form); }
 table.g .f-cell { background:var(--flag); }
 table.g .f-digits, table.g .f-total { background:var(--bad); color:var(--badink); }
 table.g .risky { box-shadow: inset 0 0 0 1px #c99a00; }
@@ -108,6 +111,7 @@ input[type=text] { width:100%; font:inherit; border:1px solid var(--rule); borde
     <div class="toolbar">
       <button class="primary" id="accept" title="Ctrl+Enter">Accept table <kbd>Ctrl ↵</kbd></button>
       <button id="nextflag" title="Tab">Next flagged cell <kbd>Tab</kbd></button>
+      <button id="nextopen" title="Alt+N">Next unconfirmed cell <kbd>Alt N</kbd></button>
       <button id="header" title="Alt+H">Header row on/off <kbd>Alt H</kbd></button>
       <button id="thcell" title="Alt+T">Row header cell on/off <kbd>Alt T</kbd></button>
       <button id="thcol" title="Alt+L">Label column on/off <kbd>Alt L</kbd></button>
@@ -145,7 +149,7 @@ input[type=text] { width:100%; font:inherit; border:1px solid var(--rule); borde
       <div id="previewrender"></div>
     </div>
     <div class="panel" style="margin-top:10px">
-      <div class="meta" id="cellinfo">Click a cell. Enter adds a line break inside the cell. Coloured cells need a look: yellow = readers disagree, red = digits or a total do not match the PDF, purple = the second check reads it differently, gold underline = settled by the PDF-then-Gemini rule, thin gold edge = brackets, %, dashes or separators. Shift+click a second cell to select a block for Merge. The small numbers above the table are the columns in reading order.</div>
+      <div class="meta" id="cellinfo">Click a cell. Enter adds a line break inside the cell. Green = confirmed by two sources (Gemini and the PDF digits, Gemini and the PDF number in its row, Gemini and a second reader, or a reading that matches the PDF); blue = the PDF has the same digits printed in another form (separator, sign, %, brackets), pick the PDF form if that is what is printed; never green: a cell whose number the PDF row check reads differently, or where the two other readers outvoted Gemini (they read the same box, which can be the wrong one); white = read by one source only, check it on the scan (Alt+N jumps to the next one). Flag colours come first: yellow = readers disagree, red = digits or a total do not match the PDF, purple = the second check reads it differently, gold underline = settled by the PDF-then-Gemini rule, thin gold edge = brackets, %, dashes or separators. Shift+click a second cell to select a block for Merge. The small numbers above the table are the columns in reading order.</div>
       <div class="chips" id="chips"></div>
       <label class="meta" for="note">Note on this table (structure problems, wrong box, anything for me to fix)</label>
       <textarea id="note"></textarea>
@@ -213,6 +217,14 @@ function drawBoxes() {
   });
 }
 function flagsFor(c) { return (cur().flags || []).filter(f => f.r === c.r && f.c === c.c); }
+const CONFIRMED = ["gemini+pdf", "gemini+pdf row", "vote"];
+function rowCheck(c) { return (c.pdf_row && c.pdf_row.verdict) || ""; }
+function confirmed(c) {
+  const h = c.how || "", rc = rowCheck(c);
+  if (c.edited || rc === "differs" || rc === "digits_match") return false;
+  if (h === "vote") return rc === "match" || norm(c.text) === norm(c.readings && c.readings.gemini);
+  return CONFIRMED.includes(h) || (h.startsWith("rule: ") && h.endsWith(" matches the PDF digits"));
+}
 function renderJob(t) {
   const split = `<span class="pill ${page.split === "eval" ? "eval" : ""}">${page.split}</span> <span class="meta">group: ${esc(page.group_name)}</span>`;
   const by = t.labeller ? `labelled by <b>${esc(t.labeller)}</b>` : "not labelled by a person yet";
@@ -262,6 +274,7 @@ function renderTable() {
   const pf = (t.flags || []).filter(f => f.r === undefined);
   $("flags").innerHTML = pf.map(f => `<span class="pill bad">${esc(f.note)}</span>`).join("") +
     `<span class="pill ${t.clean ? "ok" : "warn"}">${t.clean ? "no flags" : (t.flags || []).filter(f => f.r !== undefined).length + " flagged cells"}</span>` +
+    (g && g.cells ? `<span class="pill ok" title="green cells: two sources agree">${g.cells.filter(confirmed).length} of ${g.cells.length} cells confirmed</span>` : "") +
     (t.checked_by ? `<span class="pill ok">second check: ${esc(t.checked_by)}</span>` : "");
   if (!g || !g.cells) { $("grid").innerHTML = `<tr><td>No table could be read: ${esc(t.error || "")}. Skip it or note what is wrong.</td></tr>`; return; }
   $("grid").dir = t.dir === "rtl" ? "rtl" : "ltr";
@@ -270,7 +283,8 @@ function renderTable() {
   let html = `<tr class="colnum">` + Array.from({length: nCols(g)}, (_, k) => `<td>${k + 1}</td>`).join("") + "</tr>";
   Object.keys(rows).map(Number).sort((a, b) => a - b).forEach(r => {
     html += "<tr>" + rows[r].sort((a, b) => a[0].c - b[0].c).map(([c, i]) => {
-      const fl = flagsFor(c), cls = [...fl.map(f => "f-" + f.kind), c.risky ? "risky" : ""].join(" ");
+      const fl = flagsFor(c), cls = [confirmed(c) ? "conf" : "", !c.edited && rowCheck(c) === "digits_match" ? "formq" : "",
+        ...fl.map(f => "f-" + f.kind), c.risky ? "risky" : ""].join(" ");
       const tag = c.th ? "th" : "td";
       return `<${tag} data-i="${i}" class="${cls}" contenteditable="true"${c.rs > 1 ? ` rowspan="${c.rs}"` : ""}${c.cs > 1 ? ` colspan="${c.cs}"` : ""}>${esc(cellText(c))}</${tag}>`;
     }).join("") + "</tr>";
@@ -281,7 +295,7 @@ function renderTable() {
     el.onmousedown = e => { if (e.shiftKey && sel !== null) { e.preventDefault(); setRange(sel, +el.dataset.i); } };
     el.onfocus = () => { anchor = null; select(+el.dataset.i); };
     el.onkeydown = e => { if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) { e.preventDefault(); document.execCommand("insertLineBreak"); } };
-    el.oninput = () => { setLines(g.cells[+el.dataset.i], el.innerText.split("\n")); queueSave(); };
+    el.oninput = () => { setLines(g.cells[+el.dataset.i], el.innerText.split("\n")); el.classList.remove("conf", "formq"); queueSave(); };
   });
   sel = null; $("chips").innerHTML = "";
 }
@@ -291,10 +305,12 @@ function select(i) {
   const el = $("grid").querySelector(`[data-i="${i}"]`); if (el) el.classList.add("sel");
   sel = i;
   const fl = flagsFor(c);
-  $("cellinfo").innerHTML = `Row ${c.r + 1}, column ${c.c + 1}` + (c.th ? " · header cell" : "") + (c.how ? ` · decided by ${esc(c.how)}` : "") +
+  const rc = rowCheck(c), rcText = rc && rc !== "match" ? ` · PDF row check: ${esc(rc.replace("_", " "))}` + (c.pdf_row.pdf_form ? ` (${esc(c.pdf_row.pdf_form)})` : "") + (c.pdf_row.why ? ` (${esc(c.pdf_row.why)})` : "") : "";
+  $("cellinfo").innerHTML = `Row ${c.r + 1}, column ${c.c + 1}` + (c.th ? " · header cell" : "") + (c.how ? ` · decided by ${esc(c.how)}` : "") + rcText +
     (fl.length ? " · " + fl.map(f => `<b>${esc(f.note)}</b>`).join(" · ") : "");
   const rd = Object.assign({}, c.readings || {}), seen = new Map();
-  fl.filter(f => f.choice !== undefined).forEach(f => rd["second check"] = f.choice);
+  if (["differs", "digits_match"].includes(rc) && c.pdf_row.pdf_form) rd["PDF"] = c.pdf_row.pdf_form;
+  fl.filter(f => f.choice !== undefined).forEach(f => rd[f.kind === "judge" ? "second check" : "PDF"] = f.choice);
   for (const [k, v] of Object.entries(rd)) { if (v === null || v === undefined) continue; const key = norm(v); seen.set(key, (seen.get(key) ? seen.get(key) + ", " : "") + k); }
   $("chips").innerHTML = [...seen].map(([v, who]) => `<span class="chip" data-v="${esc(v)}">${esc(v) || "(empty)"}<small>${esc(who)}</small></span>`).join("");
   $("chips").querySelectorAll(".chip").forEach(ch => ch.onclick = () => {
@@ -324,6 +340,15 @@ function nextFlag(back) {
   const pos = flagged.indexOf(sel);
   const nxt = flagged[(pos + (back ? -1 : 1) + flagged.length) % flagged.length];
   $("grid").querySelector(`[data-i="${nxt}"]`).focus();
+}
+function nextOpen() {
+  const t = cur(); if (!t.grid || !t.grid.cells) return;
+  const order = t.grid.cells.map((c, i) => [c, i]).sort((a, b) => a[0].r - b[0].r || a[0].c - b[0].c);
+  const open = order.filter(([c]) => !confirmed(c)).map(([, i]) => i);
+  if (!open.length) { $("accept").focus(); return; }
+  const at = order.findIndex(([, i]) => i === sel);
+  const nxt = open.find(i => order.findIndex(([, j]) => j === i) > at);
+  $("grid").querySelector(`[data-i="${nxt === undefined ? open[0] : nxt}"]`).focus();
 }
 function queueSave() {
   clearTimeout(saveTimer);
@@ -511,6 +536,7 @@ $("merge").onclick = merge; $("split").onclick = split; $("colafter").onclick = 
 $("rowafter").onclick = insertRow; $("rowdel").onclick = deleteRow; $("undo").onclick = undo;
 $("accept").onclick = accept;
 $("nextflag").onclick = () => nextFlag();
+$("nextopen").onclick = () => nextOpen();
 $("dirrtl").onclick = () => setDir("rtl");
 $("dirltr").onclick = () => setDir("ltr");
 $("header").onclick = toggleHeader;
@@ -539,6 +565,7 @@ document.addEventListener("keydown", e => {
   else if (e.altKey && e.code === "KeyC") { e.preventDefault(); insertCol(); }
   else if (e.altKey && e.code === "KeyR") { e.preventDefault(); insertRow(); }
   else if (e.altKey && e.code === "KeyZ") { e.preventDefault(); undo(); }
+  else if (e.altKey && e.code === "KeyN") { e.preventDefault(); nextOpen(); }
 });
 window.addEventListener("resize", drawBoxes);
 loadQueue();

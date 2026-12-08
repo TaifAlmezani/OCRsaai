@@ -37,14 +37,22 @@ def png(path, h=120, w=200):
     return path
 
 
+TABLES_YAML = yaml.safe_load(open(common.REPO / "tables.yaml"))
+R3_CAP = {"max_tokens": 16000, "min_tokens": 2000, "tokens_per_cell": 40, "tokens_base": 1000, "char_loop_run": 40}
+
+
 class FakeCaller:
-    def __init__(self, answers):
-        self.answers, self.prompts = list(answers), []
-        self.cfg = {"model": "m", "effort": "low"}
+    """Answers are strings (finish "stop", no cost) or dicts with text, finish and usd."""
+
+    def __init__(self, answers, **cfg):
+        self.answers, self.prompts, self.caps = list(answers), [], []
+        self.cfg = {**TABLES_YAML["gemini"], "model": "m", "effort": "low", **cfg}
 
     async def ask(self, text, image_url, max_tokens=16000):
         self.prompts.append(text)
-        return {"text": self.answers.pop(0), "finish": "stop", "usd": 0.0, "usage": {}}
+        self.caps.append(max_tokens)
+        a = self.answers.pop(0)
+        return {"finish": "stop", "usd": 0.0, "usage": {}, **({"text": a} if isinstance(a, str) else a)}
 
 
 def test_gemini_r3_answer_keeps_lines_th_caption(data):
@@ -78,6 +86,147 @@ def test_gemini_r3_bands_join_body_rows_and_keep_lines(data):
     assert cells[(3, 0)]["text"] == "2023" and cells[(3, 0)]["th"] and cells[(3, 1)]["lines"] == ["1", "2"]
     assert cells[(0, 1)]["lines"] == ["العدد", "(ألف)"]
     assert "Write no caption" in caller.prompts[1] and "all as <td>" not in caller.prompts[1]
+
+
+def plain_grid(n_rows, n_cols):
+    return {"dir": None, "cells": [cell(r, c) for r in range(n_rows) for c in range(n_cols)], "n_rows": n_rows,
+            "n_cols": n_cols, "problems": []}
+
+
+def test_gemini_token_cap(data):
+    db = DB(data / "t.db")
+    t = {"id": "x_t0"}
+    r3 = {**TABLES_YAML["gemini"], **R3_CAP}
+    states = [
+        (lambda: None, 16000),
+        (lambda: db.put("x_t0", "tsr", True, {"grid": plain_grid(10, 5)}), 50 * 40 + 1000),
+        (lambda: db.put("x_t0", "pdfgrid", True, plain_grid(10, 8)), 80 * 40 + 1000),
+        (lambda: db.put("x_t0", "tsr", False, None, error="x"), 80 * 40 + 1000),
+        (lambda: db.put("x_t0", "pdfgrid", True, plain_grid(2, 2)), 2000),
+        (lambda: db.put("x_t0", "pdfgrid", True, plain_grid(30, 20)), 16000),
+    ]
+    for change, want in states:
+        change()
+        assert gemini.token_cap(db, t, r3) == want
+        assert gemini.token_cap(db, t, TABLES_YAML["gemini"]) == 16000
+
+
+def test_gemini_char_loop_detection():
+    table = '<table dir="rtl"><tbody><tr><td>{}</td></tr></tbody></table>'
+    assert gemini.char_loop(table.format("الجملـ" + "ـ" * 39), "stop", 40) == {"char": "ـ", "run": 40}
+    assert gemini.char_loop(table.format("الجملـ" + "ـ" * 38), "stop", 40) is None
+    assert gemini.char_loop(table.format("التوقيع " + "." * 45), "stop", 40) == {"char": ".", "run": 45}
+    assert gemini.char_loop(table.format("-" * 60), "stop", 40) == {"char": "-", "run": 60}
+    assert gemini.char_loop(table.format("1234567890" * 20 + " 1000000 ٣٣٣٣"), "stop", 40) is None
+    assert gemini.char_loop('<table><tr><td>12</td><td>3', "length", 40) == {"char": "<", "run": 1}
+    assert gemini.char_loop(table.format("12"), "length", 40) is None
+    assert gemini.char_loop(table.format("ـ" * 500), "stop", 0) is None
+    assert gemini.char_loop('<table><tr><td>12', "length", 0) is None
+
+
+LOOP = {"text": '<table dir="rtl"><thead><tr><th>مـ' + "ـ" * 5000, "finish": "length", "usd": 0.2}
+GOOD_TATWEEL = {"text": R3_ANSWER.replace("السنة", "الجملـة"), "usd": 0.05}
+
+
+def test_gemini_char_loop_retry_ok(data):
+    db = DB(data / "t.db")
+    t = {"id": "x_t0", "crop": str(png(data / "crop.png"))}
+    db.put("x_t0", "pdfgrid", True, plain_grid(5, 4))
+    caller = FakeCaller([LOOP, GOOD_TATWEEL], **R3_CAP)
+    asyncio.run(gemini.read_whole(caller, db, t, "r3"))
+    r, first = db.get("x_t0", "gemini"), db.get("x_t0", "gemini_charloop")
+    assert r["ok"] and r["data"]["retry"] == "char_loop" and r["usd"] == 0.05 and "الجملـة" in r["data"]["html"]
+    assert not first["ok"] and first["error"] == "char_loop" and first["usd"] == 0.2
+    assert first["data"]["char"] == "ـ" and first["data"]["run"] == 5001 and len(first["data"]["raw"]) == 4000
+    assert "retry" not in first["data"] and first["data"]["max_tokens"] == 2000
+    assert db.cost("gemini") == pytest.approx(0.25)
+    assert caller.caps == [2000, 2000] and not caller.answers
+    assert caller.prompts == [gemini.PROMPTS["r3"], gemini.PROMPTS["r3"] + gemini.RETRY_LINE]
+
+
+def test_gemini_char_loop_retry_loops_again(data):
+    db = DB(data / "t.db")
+    t = {"id": "x_t0", "crop": str(png(data / "crop.png"))}
+    dots = {"text": '<table dir="rtl"><tbody><tr><td>' + "." * 80 + "</td></tr></tbody></table>", "usd": 0.01}
+    caller = FakeCaller([dots, {**LOOP, "usd": 0.15}], **R3_CAP)
+    asyncio.run(gemini.read_whole(caller, db, t, "r3"))
+    r, first = db.get("x_t0", "gemini"), db.get("x_t0", "gemini_charloop")
+    assert not r["ok"] and r["error"] == "char_loop" and r["data"]["retry"] == "char_loop" and r["usd"] == 0.15
+    assert r["data"]["char"] == "ـ" and len(r["data"]["raw"]) == 4000
+    assert first["data"]["char"] == "." and first["data"]["run"] == 80 and first["usd"] == 0.01
+    assert len(caller.prompts) == 2 and caller.caps == [16000, 16000]
+
+
+def test_gemini_char_loop_off_keeps_no_table(data):
+    db = DB(data / "t.db")
+    t = {"id": "x_t0", "crop": str(png(data / "crop.png"))}
+    db.put("x_t0", "pdfgrid", True, plain_grid(5, 4))
+    caller = FakeCaller([LOOP])
+    asyncio.run(gemini.read_whole(caller, db, t, "t2"))
+    r = db.get("x_t0", "gemini")
+    assert r["error"] == "no_table" and r["data"]["finish"] == "length" and db.get("x_t0", "gemini_charloop") is None
+    assert caller.caps == [16000] and caller.prompts == [gemini.PROMPTS["t2"]]
+
+
+def gemini_batch(data, monkeypatch, batch, answers, **gcfg):
+    db = DB(common.batch_dir(batch) / "tables.db")
+    for tid in "ABCD":
+        db.add_table(tid, "P", 0, [0, 0, 200, 120], str(png(data / f"{tid}.png")), 1.0)
+    cut = {"raw": '<table dir="rtl"><thead><tr><th>جمـ' + "ـ" * 3990, "finish": "length", "prompt": "r3",
+           "model": "m", "effort": "low", "usage": {"completion_tokens": 15996}}
+    db.put("A", "gemini", False, cut, error="no_table", usd=0.195, seconds=300)
+    db.put("B", "gemini_charloop", False, {**cut, "char": "ـ", "run": 3990}, error="char_loop", usd=0.19)
+    db.put("B", "gemini", False, {**cut, "retry": "char_loop", "char": "ـ", "run": 3990}, error="char_loop", usd=0.06)
+    db.put("C", "gemini", True, {"html": R3_ANSWER, "grid": {}, "prompt": "r3"}, usd=0.02)
+    db.put("D", "gemini_charloop", False, {**cut, "char": "ـ", "run": 3990}, error="char_loop", usd=0.18)
+    db.put("D", "gemini", False, {"retry": "char_loop"}, error="budget_stop")
+    cfg = common.load_cfg(batch, save=False)
+    cfg["gemini"].update(prompt_version="r3", reuse_prompt_versions=[], **gcfg)
+    fake = FakeCaller(answers)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    monkeypatch.setattr(gemini, "Caller", lambda client, sem, budget, g: setattr(fake, "cfg", g) or fake)
+    asyncio.run(gemini.run(batch, cfg, [], 0))
+    return db, fake
+
+
+def test_gemini_rerun_retries_stored_cut_answers(data, monkeypatch):
+    db, fake = gemini_batch(data, monkeypatch, "bg", [GOOD_TATWEEL, GOOD_TATWEEL], **R3_CAP)
+    assert fake.prompts == [gemini.PROMPTS["r3"] + gemini.RETRY_LINE] * 2 and not fake.answers
+    for tid in "AD":
+        r = db.get(tid, "gemini")
+        assert r["ok"] and r["data"]["retry"] == "char_loop" and r["usd"] == 0.05
+    first = db.get("A", "gemini_charloop")
+    assert first["usd"] == 0.195 and first["seconds"] == 300 and first["data"]["finish"] == "length"
+    assert first["data"]["char"] == "ـ" and first["data"]["run"] == 3991 and first["data"]["raw"].startswith("<table")
+    assert db.get("B", "gemini")["error"] == "char_loop" and db.get("B", "gemini")["usd"] == 0.06
+    assert db.cost("gemini") == pytest.approx(0.195 + 0.19 + 0.06 + 0.02 + 0.18 + 2 * 0.05)
+
+
+def test_gemini_rerun_with_char_loop_off_reads_whole_as_before(data, monkeypatch):
+    db, fake = gemini_batch(data, monkeypatch, "bo", [R3_ANSWER] * 2)
+    assert fake.prompts == [gemini.PROMPTS["r3"]] * 2 and fake.caps == [16000] * 2 and not fake.answers
+    assert all(db.get(tid, "gemini")["ok"] and "retry" not in db.get(tid, "gemini")["data"] for tid in "AD")
+    assert db.get("A", "gemini_charloop") is None and db.get("B", "gemini")["error"] == "char_loop"
+
+
+@pytest.mark.parametrize("data_kw,flagged", [
+    ({"retry": "char_loop", "html": "<table><tr><th>الجملـة</th></tr></table>"}, True),
+    ({"retry": "char_loop", "html": "<table><tr><th>الجملة</th></tr></table>"}, False),
+    ({"html": "<table><tr><th>الجملـة</th></tr></table>"}, False),
+])
+def test_structure_tatweel_flag_after_retry(data, monkeypatch, data_kw, flagged):
+    db = DB(common.batch_dir("bt") / "tables.db")
+    db.add_page({"id": "P", "source": "gastat", "pdf": "x.pdf", "page": 1, "table_dirs": {"0": "rtl"}}, "new",
+                image="p.png", size=[30, 20])
+    db.add_table("P_t0", "P", 0, [0, 0, 30, 20], "c.png", 1.0)
+    db.put("P_t0", "pdfgrid", True, pdf_grid(rtl=True))
+    db.put("P_t0", "gemini", True, {"grid": gem_grid("rtl"), "prompt": "r3", **data_kw})
+    db.put("P_t0", "qwen", False, None, error="x")
+    monkeypatch.setattr(sys, "argv", ["structure", "bt"])
+    structure.main()
+    flags = db.get("P_t0", "structure")["data"]["flags"]
+    assert (structure.TATWEEL_FLAG in flags) == flagged
+    assert (structure.TATWEEL_FLAG in json.loads(db.table("P_t0")["flags"])) == flagged
 
 
 def pdf_grid(rtl):

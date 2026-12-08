@@ -14,6 +14,13 @@
 # gemini     Gemini through OpenRouter writes each table as HTML (structure and text in one call). It may
 #            answer that the image is not a table (then the table is skipped with that reason, never silently).
 #            budget_usd is a hard stop for all OpenRouter calls of the batch.
+#            Answer cap of a whole-table call: cells x tokens_per_cell + tokens_base, kept between min_tokens and
+#              max_tokens (cells = the larger cell count of the PDF grid and the table model's grid; a table with
+#              neither gets max_tokens). min_tokens = max_tokens, as here, keeps every call at 16,000 (batch 1, 2).
+#            char_loop_run: an answer with one character repeated this many times in a row (a stretched word in
+#              tatweel, dot leaders), or cut at the cap with no </table>, is a character loop: kept as
+#              "gemini_charloop" and read once more with a line on tatweel and leaders. 0 = off (batch 1 and 2:
+#              such an answer stays "no_table").
 # bands      A table whose answer loops or is cut at max_tokens is read again in bands of rows; the band
 #            edges come from the PDF grid or the table model, so no row is cut.
 # qwen       Qwen3.5-9B (local) writes the table as HTML as the fourth structure source. It runs only on
@@ -29,6 +36,11 @@
 #            accept: tables that need no person. all_agree = no flag at all; gemini_only_clean = only Gemini
 #              read some cells and nothing else is flagged (T's rule for batch 1); rule_settled = cells
 #              settled by the disagreement rule, no red flag.
+#            pdf_number_rows: also check number cells against the PDF text layer row by row, with no grid
+#              (pdfnumbers.py; for tables whose ruled PDF grid is wrong). A cell left with one source becomes
+#              "gemini+pdf row" when digits and printed form match, gets a "form" flag (with the PDF form as a
+#              choice) when only the digits match, and a red "digits" flag when the digits differ. Off for batch 1
+#              and 2.
 # review     sample_pages: accepted pages a person still checks, picked at random.
 # judge      Second check after review: a model compares the table image with the saved label on N random
 #            reviewed pages and lists cells it thinks are wrong; only those pages go back to review.
@@ -75,6 +87,11 @@ gemini:
   budget_usd: 8.0
   prompt_version: t2
   reuse_prompt_versions: [t1]     # answers made with these prompts are kept (t2 only adds "not a table")
+  max_tokens: 16000
+  min_tokens: 16000
+  tokens_per_cell: 40
+  tokens_base: 1000
+  char_loop_run: 0
 
 bands:
   rows_per_band: 20
@@ -98,6 +115,7 @@ cells:
 decide:
   local_only_confirm: true
   disagreement: pdf_then_gemini
+  pdf_number_rows: false
   accept:
     all_agree: true
     gemini_only_clean: true
