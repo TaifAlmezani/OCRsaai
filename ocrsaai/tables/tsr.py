@@ -45,7 +45,9 @@ def cell_box(b, w: int, h: int, per_axis: bool) -> list[float]:
     """One box of the model (x y pairs of its corners) as [x0, y0, x1, y1]; with per_axis in pixels of the
     w x h crop, else as PaddleX returns it (both axes scaled by the long side)."""
     xs, ys = [float(v) for v in b[0::2]], [float(v) for v in b[1::2]]
-    fx, fy = (w / max(w, h), h / max(w, h)) if per_axis else (1.0, 1.0)
+    if not per_axis:
+        return [min(xs), min(ys), max(xs), max(ys)]
+    fx, fy = w / max(w, h), h / max(w, h)
     return [round(min(xs) * fx, 1), round(min(ys) * fy, 1), round(max(xs) * fx, 1), round(max(ys) * fy, 1)]
 
 
