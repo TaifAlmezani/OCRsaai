@@ -394,3 +394,10 @@ def test_export_applies_label_rules_writes_styled_and_reads_a_batch_once(tmp_pat
     assert e.value.code == 0, rep
     assert "| Styled | 1 | 100.0% | 150 | 500 |" in rep
     assert "styled is not a list of strings" in r3_check.check_row({**row, "styled": "zebra_rows"}, out)[0]
+
+
+def test_tatweel_that_stands_alone_is_kept():
+    assert r3_format.deliver_text("الجملـــة") == "الجملة"
+    assert r3_format.deliver_text("ـــ") == "ـــ"
+    g = {"cells": [{"r": 0, "c": 0, "text": "ـ"}, {"r": 0, "c": 1, "text": "الأســم"}]}
+    assert r3_format.rule_breaks(g) == ["tatweel in row 1, column 2"]

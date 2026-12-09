@@ -29,7 +29,8 @@ and, with tatweel and tashkeel taken out, holds إجمالي in any alef or hamz
 word is الجملة. So "تجارة الجملة" (wholesale trade) and a totals word inside running prose in a long cell do not
 count.
 
-Label rules of R3 (T, 9 Dec): tatweel (U+0640) is dropped, and a percent value is written number first (%13.5 is
+Label rules of R3 (T, 9 Dec): tatweel (U+0640) next to an Arabic letter is dropped (a tatweel that stands alone, as
+the dash of an empty cell, stays), and a percent value is written number first (%13.5 is
 13.5%, -%8.4 is -8.4%, ٪١٣٫٥ is ١٣٫٥٪): PERCENT_FIRST finds a % or ٪, with an optional sign before it, directly
 followed (spaces allowed) by a number and not preceded by a digit or separator. delivered(g) is the grid with
 these rules applied to every cell line and the caption; the export writes delivered(final), so every delivered
@@ -48,8 +49,8 @@ from .grid import norm_space
 
 TAGS = {"table", "caption", "thead", "tbody", "tr", "th", "td", "br"}
 ATTRS = {"table": {"dir"}, "th": {"rowspan", "colspan"}, "td": {"rowspan", "colspan"}}
-TATWEEL = "\u0640"
 TASHKEEL = re.compile("[\u064B-\u0652\u0670\u0640]")
+STRETCH = re.compile("(?<=[\u0621-\u063A\u0641-\u0652])\u0640+|\u0640+(?=[\u0621-\u063A\u0641-\u064A])")
 TOTAL_WORDS = 6
 TOTAL = re.compile(r"(?<![\u0621-\u064A])[وب]?(?:ال)?(?:[إأاآ]جمالي(?:ة|ات)?|مجموع)(?![\u0621-\u064A])|\btotal\b", re.I)
 DIGITS = "0-9\u0660-\u0669\u06F0-\u06F9"
@@ -58,7 +59,7 @@ PERCENT_FIRST = re.compile(rf"(?<![{DIGITS}.,\u066B\u066C])([-\u2013\u2212+]?)([
 
 
 def deliver_text(s: str) -> str:
-    return PERCENT_FIRST.sub(r"\1\3\2", s.replace(TATWEEL, ""))
+    return PERCENT_FIRST.sub(r"\1\3\2", STRETCH.sub("", s))
 
 
 def delivered(g: dict) -> dict:
@@ -82,7 +83,7 @@ def rule_breaks(g: dict) -> list[str]:
     texts = [("caption", str(g.get("caption") or ""))]
     texts += [(f"row {c['r'] + 1}, column {c['c'] + 1}", " ".join(cell_lines(c))) for c in g["cells"]]
     for where, t in texts:
-        if TATWEEL in t:
+        if STRETCH.search(t):
             out.append(f"tatweel in {where}")
         m = PERCENT_FIRST.search(t)
         if m:
