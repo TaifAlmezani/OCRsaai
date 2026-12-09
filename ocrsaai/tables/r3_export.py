@@ -13,11 +13,13 @@ Writes into <dir>:
   export_report.md    counts, and every table left out with its reason
 
 Which tables go out: status reviewed and final.by is a name in the people file (a person saved it in the review
-page). Tables accepted by a rule or a model (final.by "claude..." or "auto:..."), not finished, skipped, or saved
-by a name the people file does not know are left out and counted by reason. The people file (YAML, default
-DATA_ROOT/tables/r3/people.yaml) maps the names saved in the database to ids, e.g. "T: L01"; the rows carry ids
-only. labeller = id of final.by; checked_by = id of final.checked_by (the second checker, written later by the
-review page) or null. A table whose labeller and checker are the same person is left out.
+page). The people file (YAML, default DATA_ROOT/tables/r3/people.yaml, read by read_people) maps the names of the
+people who check tables to ids, e.g. "T: L01", and is the only list of people: a name that is not in it is not a
+person, whether a rule, a model or a reviewer nobody added. The review page uses the same file. Tables accepted by
+a rule (status auto_ok), not finished, skipped, or saved by a name the people file does not know are left out and
+counted by reason. The rows carry ids only. labeller = id of final.by; checked_by = id of final.checked_by (the
+second checker, written later by the review page) or null. A table whose labeller and checker are the same person
+is left out.
 
 split_of(group): about 25% of the groups are eval, drawn per group with seed 20261206 (request 1.6), so a group's
 side does not depend on which other groups exist. Every group's side is kept in DATA_ROOT/tables/r3/splits.json,
@@ -67,6 +69,7 @@ from .common import DATA, local, to_data_rel
 
 R3 = DATA / "tables" / "r3"
 SPLITS = R3 / "splits.json"
+PEOPLE = R3 / "people.yaml"
 MANIFEST = DATA / "doc9_gastat" / "manifest.jsonl"
 SEED = 20261206
 EVAL_SHARE = 0.25
@@ -171,11 +174,14 @@ def why_out(t: sqlite3.Row, final: dict | None, people: dict) -> str | None:
     if t["status"] != "reviewed" or not final:
         return f"not finished (status {t['status']})"
     by = str(final.get("by") or "")
-    if by.startswith("claude") or by.startswith("auto:"):
-        return "accepted by a rule or a model"
     if by not in people:
         return f"saved by a name not in the people file ({by or 'none'})"
     return None
+
+
+def read_people(path: Path | str) -> dict[str, str]:
+    """Name saved in the database -> id written in the delivery."""
+    return {str(k): str(v) for k, v in (yaml.safe_load(open(path)) or {}).items()}
 
 
 def accepted_photos(photos: Path) -> dict[str, list[dict]]:
@@ -208,11 +214,11 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--batches", nargs="+", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--people", default=str(R3 / "people.yaml"))
+    ap.add_argument("--people", default=str(PEOPLE))
     ap.add_argument("--dry-run-allow-unchecked", action="store_true")
     ap.add_argument("--photos", choices=["none", "replace", "add"], default="none")
     a = ap.parse_args()
-    people = {str(k): str(v) for k, v in (yaml.safe_load(open(a.people)) or {}).items()}
+    people = read_people(a.people)
     out = Path(a.out)
     if out.exists() and any(out.iterdir()) and not (out / "r3_tables.jsonl").exists():
         raise SystemExit(f"{out} is not empty and holds no earlier R3 export")

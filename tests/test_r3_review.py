@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from ocrsaai.tables import common, r3_export, r3_review
 from ocrsaai.tables.db import DB
 
-USERS = {"A": "pa", "B": "pb"}
+USERS = {"A": "pa", "B": "pb", "C": "pc"}
 
 
 def cell(r, c, text, th=False, **kw):
@@ -25,6 +25,8 @@ def batch(tmp_path, monkeypatch):
     monkeypatch.setattr(common, "DATA", tmp_path)
     monkeypatch.setattr(r3_export, "SPLITS", tmp_path / "tables" / "r3" / "splits.json")
     monkeypatch.setattr(r3_export, "MANIFEST", tmp_path / "none.jsonl")
+    monkeypatch.setattr(r3_export, "PEOPLE", tmp_path / "people.yaml")
+    (tmp_path / "people.yaml").write_text("A: L01\nB: L02\n")
     monkeypatch.setenv("REVIEW_USERS", ",".join(f"{k}:{v}" for k, v in USERS.items()))
     reg = tmp_path / "tables" / "r3" / "splits.json"
     reg.parent.mkdir(parents=True)
@@ -32,7 +34,7 @@ def batch(tmp_path, monkeypatch):
                                                            "ummalqura:T": {"split": "train"}}}))
     db = DB(common.batch_dir("bt") / "tables.db")
     tables = {"e_t0": ("E", "needs_review", None), "e_t1": ("E", "auto_ok", {**grid(), "by": "auto: all agree"}),
-              "t_t0": ("T", "reviewed", {**grid(), "by": "claude (rule)"})}
+              "t_t0": ("T", "reviewed", {**grid(), "by": "model (rule)"})}
     for pid in ("E", "T"):
         db.add_page({"id": pid, "source": "ummalqura", "pdf": f"/x/{pid}.pdf", "page": 1, "kind": "k",
                      "direction_hint": "bi" if pid == "E" else None}, "new", image="none.png", size=[100, 100])
@@ -144,6 +146,19 @@ def test_second_check_structure_edit_and_train_page(batch):
     post(a, "t_t0", "accept", grid())
     assert b.get("/api/page/T").json()["tables"][0]["job"] == "done"
     assert post(b, "t_t0", "confirm", grid()).status_code == 200
+
+
+def test_person_comes_from_the_people_file(batch, tmp_path):
+    c = client("C")
+    r = post(c, "e_t0", "accept", grid())
+    assert r.status_code == 403 and "C is not in the people file" in r.json()["detail"]["problems"][0]
+    assert batch.table("e_t0")["status"] == "needs_review"
+    assert post(c, "e_t0", "save", grid(), confirmed=False).status_code == 200
+    t = client("A").get("/api/page/T").json()["tables"][0]
+    assert t["job"] == "first" and t["labeller"] is None and t["accepted_by"] == "model (rule)"
+    (tmp_path / "people.yaml").write_text("A: L01\nB: L02\nmodel (rule): L03\n")
+    t = client("A").get("/api/page/T").json()["tables"][0]
+    assert t["job"] == "done" and t["labeller"] == "model (rule)"
 
 
 def test_login_needed(batch):

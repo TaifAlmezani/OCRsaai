@@ -569,6 +569,8 @@ def review_batch(data, monkeypatch, inv):
     monkeypatch.setattr(r3_export, "DATA", data)
     monkeypatch.setattr(r3_export, "SPLITS", data / "tables" / "r3" / "splits.json")
     monkeypatch.setattr(r3_export, "MANIFEST", data / "none.jsonl")
+    monkeypatch.setattr(r3_export, "PEOPLE", data / "people.yaml")
+    (data / "people.yaml").write_text("A: L01\n")
     reg = data / "tables" / "r3" / "splits.json"
     reg.parent.mkdir(parents=True, exist_ok=True)
     reg.write_text(json.dumps({"seed": 20261206, "groups": {"ummalqura:T": {"split": "train"}}}))
@@ -596,13 +598,23 @@ def test_review_mirror_flag_and_export(data, monkeypatch, tmp_path):
     r = c.post("/api/table/T_t0", json={"action": "accept", "grid": {**t["grid"], "mirror": "yes"}, "dir_confirmed": True})
     assert r.status_code == 200, r.text
     assert json.loads(db.table("T_t0")["final"])["mirror"] is True
-    (data / "people.yaml").write_text("A: L01\n")
     out = tmp_path / "export"
     monkeypatch.setattr(sys, "argv", ["r3_export", "--batches", "bm", "--out", str(out), "--people", str(data / "people.yaml")])
     r3_export.main()
     row = json.loads((out / "r3_tables.jsonl").read_text().splitlines()[0])
     assert row["mirror_layout"] is True and row["labeller"] == "L01"
     assert c.get("/api/page/T").json()["tables"][0]["grid"]["mirror"] is True
+
+
+def test_export_person_is_a_name_in_the_people_file():
+    people = {"T": "L01"}
+    assert r3_export.why_out({"status": "reviewed"}, {"by": "T"}, people) is None
+    assert r3_export.why_out({"status": "reviewed"}, {"by": "model (rule)"}, people) == \
+        "saved by a name not in the people file (model (rule))"
+    assert r3_export.why_out({"status": "reviewed"}, {"by": "auto: all agree"}, people) == \
+        "saved by a name not in the people file (auto: all agree)"
+    assert r3_export.why_out({"status": "reviewed"}, {}, people) == "not finished (status reviewed)"
+    assert r3_export.why_out({"status": "auto_ok"}, {"by": "T"}, people) == "accepted by a rule"
 
 
 def test_review_mirror_default_false_and_check_edit(data, monkeypatch):

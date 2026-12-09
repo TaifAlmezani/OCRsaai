@@ -1,15 +1,19 @@
 """R3 review page: the review page of review.py plus what the R3 delivery needs (DATA_REQUEST v6.2, 1.2, 1.5-1.7
 and R3). One screen per page, the scan with its table boxes on the left, the table on the right.
 
-  ./tables_r3.sh <batch> review [--port 7871] [--no-login --reviewer <name>]
+  ./tables_r3.sh <batch> review [--port 7871] [--no-login --reviewer <name>] [--people <yaml>]
 
 From the MacBook:  ssh -L 7871:127.0.0.1:7871 wakeb   then open http://127.0.0.1:7871
 Login: REVIEW_USERS in .env ("name:password,..."), or --no-login on 127.0.0.1 only; every save records who made it.
+A person is a name in the people file (r3_export.read_people, default DATA_ROOT/tables/r3/people.yaml, the file the
+export reads); the file is read again on every request, so a person added to it counts without a restart. Accept
+and Confirm by a signed-in name that is not in the people file are refused (403), since the export would not
+deliver that table.
 
 Two jobs, chosen per table from its state and the signed-in person:
   first check   every table that is not reviewed by a person, skipped or not_table. A table with status auto_ok,
-                or reviewed with final.by starting with "claude" or "auto:", is not checked: in R3 a rule never
-                finishes a table. Accept sets status reviewed, final.by and final.ts.
+                or reviewed with a final.by that is not in the people file (a rule or a model), is not checked:
+                in R3 a rule never finishes a table. Accept sets status reviewed, final.by and final.ts.
   second check  a table a different person accepted, on a page whose group is eval (r3_export.split_of of
                 r3_export.group_of), with no final.checked_by. Confirm sets final.checked_by and final.checked_ts
                 and never changes final.by. A second check by the person who is final.by is refused (409).
@@ -65,20 +69,15 @@ KEPT = ("by", "ts", "checked_by", "checked_ts", "check_edits", "check_base", "di
 security = HTTPBasic(auto_error=False)
 
 
-def is_person(by) -> bool:
-    by = str(by or "")
-    return bool(by) and not by.startswith(("claude", "auto:"))
+def person_done(status: str, final: dict | None, people: dict) -> bool:
+    return status == "reviewed" and bool(final) and str(final.get("by") or "") in people
 
 
-def person_done(status: str, final: dict | None) -> bool:
-    return status == "reviewed" and bool(final) and is_person(final.get("by"))
-
-
-def job_of(status: str, final: dict | None, split: str, user: str) -> str:
+def job_of(status: str, final: dict | None, split: str, user: str, people: dict) -> str:
     """first, second, wait (eval, accepted by this person, waits for someone else) or done."""
     if status in ("skipped", "not_table"):
         return "done"
-    if not person_done(status, final):
+    if not person_done(status, final, people):
         return "first"
     if final.get("checked_by") or split != "eval":
         return "done"
@@ -163,7 +162,9 @@ def problems_of(g: dict, body: dict) -> list[str]:
     return out + r3_format.from_html(r3_format.to_html(g))["problems"]
 
 
-def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> FastAPI:
+def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
+             people: Path | str | None = None) -> FastAPI:
+    people_file = people or r3_export.PEOPLE
     bd = batch_dir(batch)
     db = DB(bd / "tables.db")
     cache = bd / "review" / "img"
@@ -201,6 +202,7 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> Fas
         rec = json.loads(p["rec"])
         size = json.loads(p["size"] or "null") or [0, 0]
         g_id, g_name, split = group(pid, rec)
+        people = r3_export.read_people(people_file)
         tabs = []
         for t in db.c.execute("SELECT * FROM tables WHERE page=? ORDER BY k", (pid,)):
             d = (db.get(t["id"], "decided") or {}).get("data") or {}
@@ -223,8 +225,8 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> Fas
                          "dir": (grid or {}).get("dir", "ltr"), "dir_reasons": dir_reasons(t["id"]),
                          "dir_hint": (rec.get("table_dirs") or {}).get(str(t["k"])),
                          "dir_why": (rec.get("table_dir_why") or {}).get(str(t["k"])) or [],
-                         "job": job_of(t["status"], final, split, user),
-                         "labeller": final.get("by") if final and is_person(final.get("by")) else None,
+                         "job": job_of(t["status"], final, split, user, people),
+                         "labeller": final["by"] if person_done("reviewed", final, people) else None,
                          "accepted_by": (final or {}).get("by"), "edited_by": (final or {}).get("edited_by"),
                          "checked_by": (final or {}).get("checked_by")})
         return {"id": pid, "kind": rec.get("kind"), "reason": rec.get("reason"), "source": rec.get("source"),
@@ -239,11 +241,13 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> Fas
     @app.get("/api/queue")
     def queue(user: str = Depends(who)):
         pages, first, second, reserve_first = [], 0, 0, 0
+        people = r3_export.read_people(people_file)
         for p in db.pages():
             rec = json.loads(p["rec"])
             split = group(p["id"], rec)[2]
             ts = list(db.c.execute("SELECT id, status, flags, final FROM tables WHERE page=?", (p["id"],)))
-            jobs = [job_of(t["status"], json.loads(t["final"]) if t["final"] else None, split, user) for t in ts]
+            jobs = [job_of(t["status"], json.loads(t["final"]) if t["final"] else None, split, user, people)
+                    for t in ts]
             nf, ns = jobs.count("first"), jobs.count("second")
             n_flags = sum(len([f for f in norm_flags(t["flags"])
                                if f.get("kind") not in ("check", "rule", "gemini_only")])
@@ -306,7 +310,8 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> Fas
         old = json.loads(t["final"]) if t["final"] else {}
         p = db.page(t["page"])
         split = group(t["page"], json.loads(p["rec"]))[2]
-        job = job_of(t["status"], old, split, user)
+        people = r3_export.read_people(people_file)
+        job = job_of(t["status"], old, split, user, people)
         g = body.get("grid")
         if g is not None:
             g = {k: v for k, v in g.items() if k not in KEPT}
@@ -321,8 +326,10 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> Fas
         if action in ("accept", "confirm"):
             if g is None:
                 raise HTTPException(422, {"problems": ["no grid sent"]})
+            if user not in people:
+                raise HTTPException(403, {"problems": [f"{user} is not in the people file {people_file}"]})
             if action == "confirm":
-                if not person_done(t["status"], old):
+                if not person_done(t["status"], old, people):
                     raise HTTPException(409, {"problems": ["this table has not been accepted by a person yet"]})
                 if old["by"] == user:
                     raise HTTPException(409, {"problems": [f"{user} accepted this table; the second check must be "
@@ -339,7 +346,7 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> Fas
                 g["check_edits"] = check_edits(g.pop("check_base", None) or snapshot(old), g)
                 g["checked_by"], g["checked_ts"] = user, now
             db.set_table(tid, status="reviewed", final=g)
-            return {"ok": True, "status": "reviewed", "job": job_of("reviewed", g, split, user)}
+            return {"ok": True, "status": "reviewed", "job": job_of("reviewed", g, split, user, people)}
         if g is not None and job == "second" and "check_base" not in g:
             g["check_base"] = snapshot(old)
         kw = {"status": "skipped" if action == "skip" else t["status"]}
@@ -348,7 +355,7 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local") -> Fas
         if action == "skip":
             kw["error"] = f"skipped by {user}: {body.get('reason', '')}"
         db.set_table(tid, **kw)
-        return {"ok": True, "status": kw["status"], "job": job_of(kw["status"], g or old, split, user)}
+        return {"ok": True, "status": kw["status"], "job": job_of(kw["status"], g or old, split, user, people)}
 
     @app.post("/api/page/{pid}")
     async def save_page(pid: str, request: Request, user: str = Depends(who)):
@@ -373,11 +380,12 @@ def main() -> None:
     ap.add_argument("--no-login", action="store_true",
                     help="only with --host 127.0.0.1 (reached through an SSH tunnel)")
     ap.add_argument("--reviewer", default="local", help="name saved with every label when there is no login")
+    ap.add_argument("--people", default=str(r3_export.PEOPLE))
     a = ap.parse_args()
     if a.no_login and a.host not in ("127.0.0.1", "localhost"):
         raise SystemExit("--no-login is only allowed on 127.0.0.1")
     import uvicorn
-    uvicorn.run(make_app(a.batch, a.no_login, a.reviewer), host=a.host, port=a.port, log_level="warning")
+    uvicorn.run(make_app(a.batch, a.no_login, a.reviewer, a.people), host=a.host, port=a.port, log_level="warning")
 
 
 if __name__ == "__main__":
