@@ -530,6 +530,32 @@ def test_r3_pick_kind_options_and_cell_caps(pool):
         r3_pick.pick("rp", pick_cfg(kinds=[["scan", "ummalqura", 1, "scan", {"max_pages": 3}]]))
 
 
+def test_r3_pick_extra_source(pool):
+    import pypdfium2 as pdfium
+    pdf = pool / "xs" / "raw" / "m.pdf"
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    doc = pdfium.PdfDocument.new()
+    doc.new_page(100 * 72 / 200 * 4, 140 * 72 / 200 * 4)
+    doc.save(str(pdf))
+    mdir = pool / "mining" / "xs"
+    png(mdir / "images" / "xs__m_p0001.png", h=560, w=400)
+    common.write_jsonl(mdir / "layout.jsonl", [{"pdf": "xs/raw/m.pdf", "page": 1, "w": 100, "h": 140, "rotation": 0,
+                                                "text_chars": 0, "boxes": []}])
+    common.write_jsonl(mdir / "pages.jsonl", [{"id": "xs__m_p0001", "source": "XS", "pdf": str(pdf), "page": 1,
+                                               "scan": False, "page_url": "u/m", "notice": "with permission"}])
+    common.write_jsonl(pool / "tables" / "r3" / "inventory" / "xs.jsonl",
+                       [inv_row("xs", "m", 1, 0, [10, 10, 90, 60], dir_guess="ltr",
+                                dir_evidence=["year column on the left -> ltr"])])
+    kinds = [["ltr_x", "xs", 1, "ltr_years"]]
+    assert r3_pick.pick("rp", pick_cfg(kinds=kinds)) == []
+    rows = r3_pick.pick("rp", pick_cfg(kinds=kinds, sources=["xs"]))
+    assert [r["id"] for r in rows] == ["xs__m_p0001"]
+    r = rows[0]
+    assert r["source"] == "xs" and r["table_dirs"] == {"0": "ltr"} and r["group"] == "xs:m"
+    assert r["src"] == {"page_url": "u/m", "notice": "with permission"}
+    assert r["image"].endswith("mining/xs/images/xs__m_p0001.png")
+
+
 def test_r3_pick_cells_and_preference():
     r = inv_row("gastat", "a", 1, 0, [0, 0, 1, 1])
     assert r3_pick.cells(r) == 20 and r3_pick.cells({**r, "n_body_lines": 30}) == 124
