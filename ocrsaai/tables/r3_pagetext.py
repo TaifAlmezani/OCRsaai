@@ -623,6 +623,8 @@ def main() -> None:
         raise SystemExit(f"pagetext is off for {a.batch}: set pagetext.enabled: true in its config.yaml")
     if not a.dry_run and a.max_cost is None:
         raise SystemExit("a paid run needs --max-cost USD")
+    for s in (cfg.get("r3_pick") or {}).get("sources") or []:
+        common.SOURCES.setdefault(s, common.DATA / "mining" / s)
     if not a.dry_run:
         cfg = load_cfg(a.batch, a.sets)
     dry = (Path(a.out) if a.out else batch_dir(a.batch) / "pagetext_dry") if a.dry_run else None
