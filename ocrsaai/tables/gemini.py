@@ -147,16 +147,20 @@ class Budget:
         return self.spent < self.limit
 
 
+def request_body(cfg: dict, text: str, image_url: str, max_tokens: int) -> dict:
+    return {"model": cfg["model"], "temperature": 0, "max_tokens": max_tokens,
+            "reasoning": {"effort": cfg["effort"]}, "usage": {"include": True},
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": image_url}}]}]}
+
+
 class Caller:
     def __init__(self, client: httpx.AsyncClient, sem: asyncio.Semaphore, budget: Budget, gcfg: dict):
         self.client, self.sem, self.budget, self.cfg = client, sem, budget, gcfg
 
     async def ask(self, text: str, image_url: str, max_tokens: int = 16000) -> dict:
         """One call. Returns {text, finish, usd, usage} or {error}."""
-        body = {"model": self.cfg["model"], "temperature": 0, "max_tokens": max_tokens,
-                "reasoning": {"effort": self.cfg["effort"]}, "usage": {"include": True},
-                "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": image_url}}]}]}
+        body = request_body(self.cfg, text, image_url, max_tokens)
         async with self.sem:
             if not self.budget.ok():
                 return {"error": "budget_stop", "usd": 0.0}
