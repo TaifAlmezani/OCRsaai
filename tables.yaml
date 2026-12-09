@@ -50,6 +50,7 @@
 # judge      Second check after review: a model compares the table image with the saved label on N random
 #            reviewed pages and lists cells it thinks are wrong; only those pages go back to review.
 # export     Where the batch goes; usage terms are per source.
+# r3_collect Not a batch setting: the R3 batches that ./tables_r3.sh all collect gathers into one folder.
 
 pick:
   seed: 2
@@ -140,3 +141,7 @@ judge:
 
 export:
   repo: ""                       # set per batch, e.g. OCRData/tables_batch2 (upload only when T says so)
+
+r3_collect:                      # ./tables_r3.sh all collect (ocrsaai/tables/r3_collect.py); read only, no upload
+  batches: [r3p1, r3b1, r3s1]    # every R3 batch; add a new one here
+  out: tables/r3/collected       # relative to DATA_ROOT
