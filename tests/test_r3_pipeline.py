@@ -1,7 +1,9 @@
 """R3 machine steps on small batches built in a temp folder (no real batch, no network): Gemini answers of prompt r3
 read with the R3 parser (whole and in bands), per-table direction hints in the structure vote, decide dropping
 lines of cells whose text is not Gemini's and accepting nothing when every accept rule is off, crops with a page
-image path and the inventory result, the R3 page pick, and the mirror flag in the review page and the export."""
+image path and the inventory result, the R3 page pick, the mirror flag in the review page and the export, prompt r3d
+(direction lines per hint, bands, re-reading some tables with the old answers kept) and the steps after Gemini run on
+chosen tables only; prompts t1, t2 and r3 are checked against digests of the request bodies made before r3d existed."""
 import asyncio
 import json
 import sys
@@ -772,3 +774,229 @@ def test_r3_pick_computes_and_caches_keys_of_scans(pool):
     rec = k.of("ummalqura", "ummalqura/raw/u.pdf", 1, 0, [10, 10, 90, 40], [100, 140], True)
     assert rec["key"] is None and rec["why"] == "scan"
     assert r3_pick.Keys().rows[r3_pick.Keys.ident("ummalqura/raw/u.pdf", 1, [10, 10, 90, 40])]["why"] == "scan"
+
+
+class BodyCaller(FakeCaller):
+    """FakeCaller that also keeps the request body each call would send."""
+
+    def __init__(self, answers, **cfg):
+        super().__init__(answers, **cfg)
+        self.bodies = []
+
+    async def ask(self, text, image_url, max_tokens=16000):
+        self.bodies.append(gemini.request_body(self.cfg, text, image_url, max_tokens))
+        return await super().ask(text, image_url, max_tokens)
+
+
+def hinted_table(data, hint, name="t.db", h=120, n_rows=0):
+    db = DB(data / name)
+    rec = {"id": "P", "source": "sama", "pdf": "x.pdf", "page": 1}
+    if hint is not None:
+        rec["table_dirs"] = {"0": hint}
+    db.add_page(rec, "new", image="p.png", size=[200, h])
+    db.add_table("P_t0", "P", 0, [0, 0, 200, h], str(png(data / f"{name}.png", h=h)), 1.0)
+    if n_rows:
+        db.put("P_t0", "tsr", True, {"grid": plain_grid(n_rows, 2)})
+    return db, db.table("P_t0")
+
+
+def bodies_digest(bodies):
+    import hashlib
+    for b in bodies:
+        b["messages"][0]["content"][1]["image_url"]["url"] = "img"
+    return hashlib.sha256(json.dumps(bodies, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def old_version_bodies(data, pv):
+    """Whole read, character-loop retry and a read in two bands of a table whose page row says ltr."""
+    bodies = []
+    db, t = hinted_table(data, "ltr", f"{pv}w.db")
+    caller = BodyCaller([LOOP, R3_ANSWER], **R3_CAP)
+    asyncio.run(gemini.read_whole(caller, db, t, pv))
+    bodies += caller.bodies
+    db, t = hinted_table(data, "ltr", f"{pv}b.db", h=400, n_rows=40)
+    band2 = R3_ANSWER.replace("2021", "2023").replace("2022", "2024")
+    caller = BodyCaller([R3_ANSWER, band2], **R3_CAP)
+    asyncio.run(gemini.read_banded(caller, db, t, pv, 20))
+    return bodies + caller.bodies
+
+
+def test_gemini_old_prompt_versions_send_what_they_sent_before(data):
+    got = {}
+    for pv in ("t1", "t2", "r3"):
+        bodies = old_version_bodies(data, pv)
+        assert len(bodies) == 4
+        got[pv] = bodies_digest(bodies)
+    assert got == OLD_BODIES
+
+
+OLD_BODIES = {"t1": "0172c68808597b89a322ed244f356139b4c5284c7af7456d6e379cbb5f90c421",
+              "t2": "32eb4f3d4585da072ee114a0ee91468324d3f3479acd984d42dfa6add9e88e10",
+              "r3": "a2075fab0a9e8aaa2fe27d1ad6474f3e2aaf597196c031be17b9c5fdcd1878df"}
+
+
+def r3d_answer(dir_, years=("2021", "2022")):
+    return R3_ANSWER.replace('dir="ltr"', f'dir="{dir_}"').replace("2021", years[0]).replace("2022", years[1])
+
+
+def test_gemini_r3d_is_r3_plus_one_sentence_in_rule_2():
+    r3, r3d = gemini.PROMPTS["r3"], gemini.PROMPTS["r3d"]
+    assert r3d.replace(gemini.ONE_CELL, "") == r3 and r3d.count(gemini.ONE_CELL) == 1
+    rule2 = next(line for line in r3d.splitlines() if line.startswith("2. "))
+    assert rule2.endswith("Arabic above English is one cell; it does not mean label columns on both sides.")
+
+
+@pytest.mark.parametrize("hint", ["ltr", "rtl", "unsure", None])
+def test_gemini_r3d_whole_read_sends_the_hint_line(data, hint):
+    db, t = hinted_table(data, hint)
+    caller = FakeCaller([LOOP, r3d_answer("ltr")], **R3_CAP)
+    asyncio.run(gemini.read_whole(caller, db, t, "r3d"))
+    line = gemini.DIR_LINES.get(hint, "")
+    assert caller.prompts == [gemini.PROMPTS["r3d"] + line, gemini.PROMPTS["r3d"] + line + gemini.RETRY_LINE]
+    if hint == "ltr":
+        assert 'Write <table dir="ltr"> and start every row, header rows included, with its leftmost cell.' in line
+    if hint in ("unsure", None):
+        assert "laid out" not in caller.prompts[0].split("10. ")[1]
+    r = db.get("P_t0", "gemini")
+    assert r["ok"] and r["data"]["prompt"] == "r3d" and r["data"]["hint"] == hint
+    assert r["data"]["retry"] == "char_loop" and db.get("P_t0", "gemini_charloop")["data"]["hint"] == hint
+
+
+def r3d_bands(data, hint, answers):
+    db, t = hinted_table(data, hint, h=400, n_rows=40)
+    caller = FakeCaller(answers, **R3_CAP)
+    asyncio.run(gemini.read_banded(caller, db, t, "r3d", 20))
+    return db.get("P_t0", "gemini"), caller
+
+
+@pytest.mark.parametrize("hint,band1,told", [("unsure", "rtl", "rtl"), (None, "ltr", "ltr"), ("unsure", "ltr", "ltr")])
+def test_gemini_r3d_later_bands_get_band_1_direction(data, hint, band1, told):
+    r, caller = r3d_bands(data, hint, [r3d_answer(band1), r3d_answer(band1, ("2023", "2024"))])
+    p = gemini.PROMPTS["r3d"]
+    assert caller.prompts[0] == p + gemini.BAND_FIRST
+    assert caller.prompts[1] == p + gemini.DIR_LINES[told] + gemini.BAND_PLAIN_R3
+    assert r["ok"] and r["data"]["band_dirs"] == [band1, band1] and r["data"]["want_dir"] == told
+    assert r["data"]["grid"]["dir"] == told and r["data"]["dir_retry"] == [] and not r["data"]["grid"]["problems"]
+
+
+def test_gemini_r3d_unsure_bands_that_disagree_are_flagged_not_retried(data):
+    r, caller = r3d_bands(data, "unsure", [r3d_answer("ltr"), r3d_answer("rtl", ("2023", "2024"))])
+    assert len(caller.prompts) == 2 and r["ok"]
+    assert r["data"]["grid"]["problems"][0] == "bands disagree in direction: the table is ltr, band 2 wrote rtl"
+    assert structure.band_dir_flags(r) == ["direction: Gemini's bands disagree (table ltr, band 2 wrote the other "
+                                           "way); check the column order of every row"]
+
+
+def test_gemini_r3d_hinted_band_answering_the_other_way_is_asked_again(data):
+    later = gemini.PROMPTS["r3d"] + gemini.DIR_LINES["ltr"] + gemini.BAND_PLAIN_R3
+    r, caller = r3d_bands(data, "ltr", [{"text": r3d_answer("ltr"), "usd": 0.02},
+                                        {"text": r3d_answer("rtl", ("2023", "2024")), "usd": 0.01},
+                                        {"text": r3d_answer("ltr", ("2023", "2024")), "usd": 0.01}])
+    assert caller.prompts[0] == gemini.PROMPTS["r3d"] + gemini.DIR_LINES["ltr"] + gemini.BAND_FIRST
+    assert caller.prompts[1:] == [later, later + gemini.again_line("rtl", "ltr")]
+    assert gemini.again_line("rtl", "ltr") == ('\n\nAn earlier answer for this image wrote dir="rtl", but this table '
+                                               'is laid out left to right. Write <table dir="ltr"> and start every '
+                                               'row, header rows included, with its leftmost cell.')
+    assert r["ok"] and r["data"]["dir_retry"] == [2] and r["data"]["band_dirs"] == ["ltr", "ltr"]
+    assert r["usd"] == pytest.approx(0.04) and not r["data"]["grid"]["problems"] and not structure.band_dir_flags(r)
+    assert [c["text"] for c in r["data"]["grid"]["cells"] if c["c"] == 0][-2:] == ["2023", "2024"]
+
+
+def test_gemini_r3d_hinted_bands_still_disagreeing_are_flagged(data):
+    r, caller = r3d_bands(data, "ltr", [r3d_answer("rtl"), r3d_answer("rtl"), r3d_answer("ltr", ("2023", "2024"))])
+    first = gemini.PROMPTS["r3d"] + gemini.DIR_LINES["ltr"] + gemini.BAND_FIRST
+    assert caller.prompts[:2] == [first, first + gemini.again_line("rtl", "ltr")]
+    assert gemini.DIR_LINES["ltr"] in caller.prompts[2] and len(caller.prompts) == 3
+    d = r["data"]
+    assert r["ok"] and d["dir_retry"] == [1] and d["band_dirs"] == ["rtl", "ltr"] and d["grid"]["dir"] == "ltr"
+    assert d["grid"]["problems"][0] == "bands disagree in direction: the table is ltr, band 1 wrote rtl"
+    assert structure.band_dir_flags(r)[0].startswith("direction: Gemini's bands disagree (table ltr, band 1 wrote")
+
+
+def test_gemini_r3d_band_retry_that_fails_keeps_the_first_answer(data):
+    r, caller = r3d_bands(data, "rtl", [r3d_answer("rtl"), r3d_answer("ltr", ("2023", "2024")),
+                                        {"error": "call_failed: x", "usd": 0.0}])
+    assert len(caller.prompts) == 3 and r["ok"] and r["data"]["band_dirs"] == ["rtl", "ltr"]
+    assert "band 2 wrote ltr" in r["data"]["grid"]["problems"][0]
+
+
+def test_gemini_rerun_of_some_tables_with_r3d_keeps_the_old_answers(data, monkeypatch):
+    db = DB(common.batch_dir("bk") / "tables.db")
+    db.add_page({"id": "P", "source": "sama", "pdf": "x.pdf", "page": 1, "table_dirs": {"0": "ltr", "1": "ltr"}},
+                "new", image="p.png", size=[200, 120])
+    for k in (0, 1):
+        db.add_table(f"P_t{k}", "P", k, [0, 0, 200, 120], str(png(data / f"{k}.png")), 1.0)
+        db.put(f"P_t{k}", "gemini", True, {"html": R3_ANSWER, "grid": {}, "prompt": "r3"}, usd=0.03)
+    db.put("P_t0", "gemini_loop", False, {"raw": "x", "prompt": "r3"}, error="loop", usd=0.05)
+    cfg = common.load_cfg("bk", save=False)
+    cfg["gemini"].update(prompt_version="r3d", reuse_prompt_versions=[], budget_usd=1.0, **R3_CAP)
+    fake = FakeCaller([r3d_answer("ltr")])
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    monkeypatch.setattr(gemini, "Caller", lambda client, sem, budget, g: setattr(fake, "cfg", g) or fake)
+    asyncio.run(gemini.run("bk", cfg, ["P_t0"], 0))
+    assert fake.prompts == [gemini.PROMPTS["r3d"] + gemini.DIR_LINES["ltr"]]
+    new, old = db.get("P_t0", "gemini"), db.get("P_t0", "gemini_was_r3")
+    assert new["ok"] and new["data"]["prompt"] == "r3d" and old["data"]["prompt"] == "r3" and old["usd"] == 0.03
+    assert db.get("P_t0", "gemini_loop") is None and db.get("P_t0", "gemini_loop_was_r3")["usd"] == 0.05
+    assert db.get("P_t1", "gemini")["data"]["prompt"] == "r3" and db.get("P_t1", "gemini_was_r3") is None
+    assert db.cost("gemini") == pytest.approx(0.03 + 0.05 + 0.03)
+    assert gemini.keep_old(db, "P_t0", {"r3d"}) == []
+    db.put("P_t0", "gemini", True, {"prompt": "r3"}, usd=0.01)
+    assert gemini.keep_old(db, "P_t0", {"r3d"}) == ["gemini_was_r3_2"]
+    assert db.get("P_t0", "gemini_was_r3")["usd"] == 0.03
+
+
+def test_gemini_rerun_with_r3_overwrites_as_before(data, monkeypatch):
+    db = DB(common.batch_dir("bw") / "tables.db")
+    db.add_table("A", "P", 0, [0, 0, 200, 120], str(png(data / "A.png")), 1.0)
+    db.put("A", "gemini", True, {"html": R3_ANSWER, "grid": {}, "prompt": "t2"}, usd=0.03)
+    cfg = common.load_cfg("bw", save=False)
+    cfg["gemini"].update(prompt_version="r3", reuse_prompt_versions=[])
+    fake = FakeCaller([R3_ANSWER])
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    monkeypatch.setattr(gemini, "Caller", lambda client, sem, budget, g: setattr(fake, "cfg", g) or fake)
+    asyncio.run(gemini.run("bw", cfg, [], 0))
+    assert db.get("A", "gemini")["data"]["prompt"] == "r3" and db.get("A", "gemini_was_t2") is None
+
+
+def test_later_steps_run_on_chosen_tables_only(data, monkeypatch):
+    db = DB(common.batch_dir("bs") / "tables.db")
+    db.add_page({"id": "P", "source": "sama", "pdf": "x.pdf", "page": 1, "table_dirs": {"0": "ltr", "1": "ltr"}},
+                "new", image="p.png", size=[30, 20])
+    for k in (0, 1):
+        tid = f"P_t{k}"
+        db.add_table(tid, "P", k, [0, 0, 30, 20], "c.png", 1.0)
+        db.put(tid, "pdfgrid", True, pdf_grid(rtl=False))
+        db.put(tid, "qwen", False, None, error="x")
+        db.put(tid, "cellsA", True, {"old": "x"})
+    db.put("P_t0", "gemini", True, {"grid": gem_grid("ltr"), "prompt": "r3d", "band_dirs": ["ltr", "rtl"],
+                                    "want_dir": "ltr"})
+    db.put("P_t1", "gemini", True, {"grid": gem_grid("ltr"), "prompt": "r3"})
+    db.set_table("P_t1", status="needs_review", flags=["kept"])
+    monkeypatch.setattr(sys, "argv", ["structure", "bs", "--only", "P_t0"])
+    structure.main()
+    assert any(f.startswith("direction: Gemini's bands disagree") for f in json.loads(db.table("P_t0")["flags"]))
+    assert db.table("P_t0")["status"] == "structured" and db.get("P_t1", "structure") is None
+    assert db.table("P_t1")["status"] == "needs_review" and json.loads(db.table("P_t1")["flags"]) == ["kept"]
+    monkeypatch.setattr(sys, "argv", ["decide", "bs", "--only", "P_t0"])
+    decide.main()
+    assert db.get("P_t0", "decided") and db.get("P_t1", "decided") is None
+    assert json.loads(db.table("P_t1")["flags"]) == ["kept"]
+
+    class Rec:
+        def __init__(self, *a):
+            pass
+
+        async def wait_ready(self, *a):
+            pass
+
+        async def close(self):
+            pass
+
+    import ocrsaai.voters.vllm_rec as vr
+    from ocrsaai.tables import cells
+    monkeypatch.setattr(vr, "VLLMRec", Rec)
+    asyncio.run(cells.run("bs", "A", 0, TABLES_YAML["cells"], ["P_t0"]))
+    assert db.get("P_t0", "cellsA")["error"] == "crop missing" and db.get("P_t1", "cellsA")["data"] == {"old": "x"}
+    asyncio.run(cells.run("bs", "A", 0, TABLES_YAML["cells"]))
+    assert db.get("P_t1", "cellsA")["data"] == {"old": "x"}
