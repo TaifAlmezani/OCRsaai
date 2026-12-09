@@ -106,6 +106,7 @@ def test_draft_final_and_reviews(root):
     assert sama["source_doc_type"] == "statistical_bulletin"
     assert m["final"]["check_exit"] == 0, (out / "final" / "check_report.md").read_text()
     assert (out / "final" / "export_report.md").is_file()
+    assert f"# R3 check: {out / 'final'}\n" in (out / "final" / "check_report.md").read_text()
     rev = {r["table"]: r for r in rows(out / "reviews" / "reviews.jsonl")}
     assert sorted(rev) == ["ba_t1", "ba_t4", "bs_t0"]
     d1 = rev["ba_t1"]["diff"]

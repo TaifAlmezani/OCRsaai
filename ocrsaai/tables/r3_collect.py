@@ -291,6 +291,8 @@ def main(argv: list[str] | None = None) -> dict:
                              cwd=common.REPO, capture_output=True, text=True)
         if not (tmp / "final" / "check_report.md").exists():
             raise SystemExit(f"collect stopped: the checker did not run on final/: {chk.stderr[-2000:]}")
+        rep = tmp / "final" / "check_report.md"
+        rep.write_text(rep.read_text().replace(str(tmp / "final"), str(out / "final"), 1))
         exported = {r["id"] for r in read_jsonl(tmp / "final" / "r3_tables.jsonl")}
         sources = sorted({r["group"].split(":")[0] for r in drafts})
         m = {"built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "commit": commit(),
