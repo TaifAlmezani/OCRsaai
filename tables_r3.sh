@@ -17,6 +17,11 @@
 #   ./tables_r3.sh <batch> pagetext --max-cost USD [--limit N] [--only <page> ...] | --dry-run [--out <dir>]
 #                                     Gemini draft of the page text outside the tables (ocrsaai/tables/r3_pagetext.py;
 #                                     paid; only for a batch whose config.yaml sets pagetext.enabled: true)
+#   ./tables_r3.sh all collect [--out <dir>] [--people <yaml>]
+#                                     every R3 batch (r3_collect.batches of tables.yaml) gathered into one folder,
+#                                     default DATA_ROOT/tables/r3/collected: drafts, person-checked export, reviews,
+#                                     backups of the batch databases (ocrsaai/tables/r3_collect.py; read only, no
+#                                     upload). A batch name in place of all gathers that batch only.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 set -a; source .env; set +a
@@ -63,6 +68,8 @@ case "$STEP" in
   export) if [[ " $* " == *" --batches "* ]]; then "${UV[@]}" python -m ocrsaai.tables.r3_export "$@"
           else "${UV[@]}" python -m ocrsaai.tables.r3_export --batches "$B" "$@"; fi ;;
   check)  "${UV[@]}" python -m ocrsaai.tables.r3_check "$@" ;;
+  collect) if [ "$B" = all ] || [[ " $* " == *" --batches "* ]]; then "${UV[@]}" --with fastapi python -m ocrsaai.tables.r3_collect "$@"
+           else "${UV[@]}" --with fastapi python -m ocrsaai.tables.r3_collect --batches "$B" "$@"; fi ;;
   pagetext) "${UVT[@]}" python -m ocrsaai.tables.r3_pagetext "$B" "$@" ;;
   photopack) "${UV[@]}" --with pillow python -m ocrsaai.tables.r3_photos pack "$B" "$@" ;;
   photos) "${UV[@]}" --with pillow python -m ocrsaai.tables.r3_photos intake "$B" "$@" ;;

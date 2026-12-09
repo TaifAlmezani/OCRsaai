@@ -90,8 +90,10 @@ LICENCE = {
               "(https://www.stats.gov.sa/ar/use-policy)",
     "ummalqura": "Umm Al-Qura site terms with written approval of 2026-11-25: personal, non-commercial use; "
                  "not the official text",
+    "sama": "Used with written permission from the Saudi Central Bank (SAMA), December 2026; not an official copy of "
+            "SAMA statistics",
 }
-DOC_TYPE = {"gastat": "statistical_bulletin", "ummalqura": "official_gazette"}
+DOC_TYPE = {"gastat": "statistical_bulletin", "ummalqura": "official_gazette", "sama": "statistical_bulletin"}
 REHEARSAL = "REHEARSAL ONLY: eval rows without a second check were let through (--dry-run-allow-unchecked). " \
             "This output must not be delivered."
 LATIN = re.compile(r"[A-Za-zÀ-ÿœŒ].*[A-Za-zÀ-ÿœŒ]")
@@ -228,14 +230,57 @@ def photo_row(row: dict, rid: str, ph: dict) -> dict:
     return new
 
 
-def main() -> None:
+def licence_of(source: str) -> str:
+    return LICENCE.get(source, f"unknown: no licence recorded for source {source}")
+
+
+def crop_of(t: sqlite3.Row, p: sqlite3.Row):
+    """The table cut from its page image at full resolution and turned upright."""
+    img = cv2.imread(str(local(p["image"])))
+    if img is None:
+        raise SystemExit(f"{t['id']}: cannot read the page image {p['image']}")
+    x0, y0, x1, y1 = json.loads(t["box"])
+    crop = img[y0:y1, x0:x1]
+    if t["rotation"] in ROT:
+        crop = cv2.rotate(crop, ROT[t["rotation"]])
+    return crop
+
+
+def row_of(t: sqlite3.Row, rec: dict, grid: dict, group: str, group_name: str, split: str, labeller: str | None,
+           checked_by: str | None, label_method: str = "model+person") -> dict:
+    """The delivery row of a table whose label is grid (as saved by the review page)."""
+    page_image = f"pages/{t['page']}.png"
+    rid = "R3_" + t["id"]
+    label = r3_format.delivered(grid)
+    meta = r3_format.table_meta(label)
+    row = {"id": rid, "image": f"images/{rid}.png", "text": r3_format.to_html(label), "language": "ar"}
+    langs = languages(label)
+    if langs:
+        row["languages"] = langs
+    row.update({
+        "source": source_text(rec, t["k"], page_image), "licence": licence_of(rec["source"]),
+        "labeller": labeller, "checked_by": checked_by, "label_method": label_method,
+        "group": group, "group_name": group_name, "split": split,
+        "capture": "scan" if rec.get("scan") else "digital",
+        "doc_type": "table_crop",
+        "tables": [{k: meta[k] for k in ("dir", "row_header", "totals_row")}],
+        "page_image": page_image, "table_box_in_page": json.loads(t["box"]),
+        "source_doc_type": DOC_TYPE.get(rec["source"], "unknown"), "has_spans": meta["has_spans"],
+        "header_rows": meta["header_rows"], "mirror_layout": bool(grid.get("mirror")),
+        "styled": [str(x) for x in grid.get("styled") or [] if isinstance(x, str)]})
+    return row
+
+
+def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None) -> dict:
+    """db_paths: batch -> tables.db to read in place of DATA_ROOT/tables/<batch>/tables.db (r3_collect reads its
+    backup copies). Returns the counts of the report."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--batches", nargs="+", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--people", default=str(PEOPLE))
     ap.add_argument("--dry-run-allow-unchecked", action="store_true")
     ap.add_argument("--photos", choices=["none", "replace", "add"], default="none")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     people = read_people(a.people)
     out = Path(a.out)
     if out.exists() and any(out.iterdir()) and not (out / "r3_tables.jsonl").exists():
@@ -246,7 +291,7 @@ def main() -> None:
     left_ids: dict[str, list[str]] = {}
     n_photo, no_file = 0, []
     for batch in dict.fromkeys(a.batches):
-        path = DATA / "tables" / batch / "tables.db"
+        path = (db_paths or {}).get(batch) or DATA / "tables" / batch / "tables.db"
         if not path.exists():
             raise SystemExit(f"no tables.db for {batch}: {path}")
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -278,33 +323,11 @@ def main() -> None:
                 left_ids.setdefault(reason, []).append(t["id"])
                 continue
             rid = "R3_" + t["id"]
-            img = cv2.imread(str(local(p["image"])))
-            if img is None:
-                raise SystemExit(f"{t['id']}: cannot read the page image {p['image']}")
-            x0, y0, x1, y1 = json.loads(t["box"])
-            crop = img[y0:y1, x0:x1]
-            if t["rotation"] in ROT:
-                crop = cv2.rotate(crop, ROT[t["rotation"]])
-            page_image = f"pages/{t['page']}.png"
+            crop = crop_of(t, p)
+            row = row_of(t, rec, final, group, group_name, split, labeller, checked_by)
+            page_image = row["page_image"]
             if not (out / page_image).exists():
                 shutil.copyfile(local(p["image"]), out / page_image)
-            label = r3_format.delivered(final)
-            meta = r3_format.table_meta(label)
-            row = {"id": rid, "image": f"images/{rid}.png", "text": r3_format.to_html(label), "language": "ar"}
-            langs = languages(label)
-            if langs:
-                row["languages"] = langs
-            row.update({
-                "source": source_text(rec, t["k"], page_image), "licence": LICENCE[rec["source"]],
-                "labeller": labeller, "checked_by": checked_by, "label_method": "model+person",
-                "group": group, "group_name": group_name, "split": split,
-                "capture": "scan" if rec.get("scan") else "digital",
-                "doc_type": "table_crop",
-                "tables": [{k: meta[k] for k in ("dir", "row_header", "totals_row")}],
-                "page_image": page_image, "table_box_in_page": [x0, y0, x1, y1],
-                "source_doc_type": DOC_TYPE[rec["source"]], "has_spans": meta["has_spans"],
-                "header_rows": meta["header_rows"], "mirror_layout": bool(final.get("mirror")),
-                "styled": [str(x) for x in final.get("styled") or [] if isinstance(x, str)]})
             shot = []
             for ph in shots.get(t["id"], []):
                 if (phdir / ph["crop"]).is_file():
@@ -363,6 +386,8 @@ def main() -> None:
             rep += [f"## {k}", ""] + [f"- {i}" for i in ids] + [""]
     (out / "export_report.md").write_text("\n".join(rep) + "\n")
     print("\n".join(rep))
+    return {"seen": dict(seen), "exported": len(rows), "by_split": dict(by_split), "left": dict(left),
+            "photo_rows": n_photo}
 
 
 if __name__ == "__main__":

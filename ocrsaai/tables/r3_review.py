@@ -152,6 +152,25 @@ def check_edits(old: dict, new: dict) -> list[dict]:
     return out
 
 
+def shown_grid(final: dict | None, decided: dict, inventory: dict) -> dict | None:
+    """The grid the page shows for a table: the saved final, else the decided grid, with dir, row_header,
+    totals_row, caption, styled and mirror filled in as the page proposes them. decided and inventory are the data
+    of the table's "decided" and "inventory" results (empty dict when missing)."""
+    grid = final or decided.get("grid")
+    if not grid:
+        return grid
+    grid = dict(grid)
+    proposal = final.get("dir") if final else decided.get("dir") or grid.get("dir")
+    grid["dir"] = r3_format.direction({"dir": proposal})
+    meta = r3_format.table_meta(grid) if grid.get("cells") else {"row_header": False, "totals_row": False}
+    grid["row_header"], grid["totals_row"] = meta["row_header"], meta["totals_row"]
+    grid["caption"] = norm_space(str(grid.get("caption") or ""))
+    grid["styled"] = styled_of(grid["styled"] if "styled" in grid else inventory.get("styled"))
+    grid["mirror"] = bool(grid["mirror"] if "mirror" in grid else
+                          inventory.get("stub_both") and inventory.get("bilingual"))
+    return grid
+
+
 def problems_of(g: dict, body: dict) -> list[str]:
     out = []
     if not body.get("dir_confirmed") or g.get("dir") not in ("rtl", "ltr"):
@@ -207,18 +226,7 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
         for t in db.c.execute("SELECT * FROM tables WHERE page=? ORDER BY k", (pid,)):
             d = (db.get(t["id"], "decided") or {}).get("data") or {}
             final = json.loads(t["final"]) if t["final"] else None
-            grid = final or d.get("grid")
-            if grid:
-                grid = dict(grid)
-                proposal = final.get("dir") if final else d.get("dir") or grid.get("dir")
-                grid["dir"] = r3_format.direction({"dir": proposal})
-                meta = r3_format.table_meta(grid) if grid.get("cells") else {"row_header": False, "totals_row": False}
-                grid["row_header"], grid["totals_row"] = meta["row_header"], meta["totals_row"]
-                grid["caption"] = norm_space(str(grid.get("caption") or ""))
-                inv = (db.get(t["id"], "inventory") or {}).get("data") or {}
-                grid["styled"] = styled_of(grid["styled"] if "styled" in grid else inv.get("styled"))
-                grid["mirror"] = bool(grid["mirror"] if "mirror" in grid else
-                                      inv.get("stub_both") and inv.get("bilingual"))
+            grid = shown_grid(final, d, (db.get(t["id"], "inventory") or {}).get("data") or {})
             tabs.append({"id": t["id"], "k": t["k"], "box": json.loads(t["box"]), "scale": t["scale"],
                          "rotation": t["rotation"], "status": t["status"], "grid": grid,
                          "flags": norm_flags(t["flags"]), "clean": d.get("clean", False), "error": t["error"],
