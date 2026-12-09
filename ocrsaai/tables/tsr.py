@@ -1,7 +1,18 @@
 """GPU step in the paddle container: turns sideways table crops upright, then reads each table's structure with
 a table-structure model (SLANeXt, wired or wireless as a table classifier decides).
 
-  docker compose run --rm -T paddle python -m ocrsaai.tables.tsr batch1 [--redo]
+  docker compose run --rm -T paddle python -m ocrsaai.tables.tsr batch1 [--redo] [--set tsr.crop_boxes=true]
+
+Cell boxes: the model gives each box as a share of the crop's own width and height (its TableBoxEncode step runs
+before the resize and pad), but PaddleX 3.7.2 decodes SLANeXt boxes by multiplying both axes by the crop's long
+side. So the boxes are stretched on the short side to the length of the long side: in r3p1 a 753 x 205 crop has
+boxes down to y = 713, and the furthest box edge lies at 1.0 to 3.8 times the crop on the short side and at 0.83 to
+0.99 on the long side (10th to 90th percentile; r3b1 and batch 1 the same). With tsr.crop_boxes (R3 batches; default
+off, so batch 1 and 2 keep their boxes) x is scaled by width / long side and y by height / long side, and the result
+carries "boxes": "crop". On the 121 tables of r3p1 and r3b1 with exact PDF cell boxes the table's outer edges then
+miss the PDF table edges by as much on the short side as on the long side (median 4% short at the far edge, 2% at
+the near edge). The boxes stay loose: in r3p1 1.6% of them overlap a PDF cell with IoU 0.5 or more (0.8% stretched),
+so they place a table, not a cell. cellboxes.tsr_upright undoes the stretch on boxes stored without the setting.
 
 Orientation: on born-digital pages the direction of the PDF glyphs (crops.py, source "pdf_orient") decides.
 Otherwise PP-LCNet_x1_0_doc_ori on the crop; when it says 90 or 270 with score >= 0.8, the crop is turned
@@ -19,7 +30,7 @@ import time
 import cv2
 
 from . import grid
-from .common import batch_dir, local
+from .common import add_cfg_args, batch_dir, load_cfg, local
 from .db import DB
 
 ROT = {"90": cv2.ROTATE_90_COUNTERCLOCKWISE, "180": cv2.ROTATE_180, "270": cv2.ROTATE_90_CLOCKWISE}
@@ -30,6 +41,14 @@ def res_dict(r) -> dict:
     return j.get("res", j)
 
 
+def cell_box(b, w: int, h: int, per_axis: bool) -> list[float]:
+    """One box of the model (x y pairs of its corners) as [x0, y0, x1, y1]; with per_axis in pixels of the
+    w x h crop, else as PaddleX returns it (both axes scaled by the long side)."""
+    xs, ys = [float(v) for v in b[0::2]], [float(v) for v in b[1::2]]
+    fx, fy = (w / max(w, h), h / max(w, h)) if per_axis else (1.0, 1.0)
+    return [round(min(xs) * fx, 1), round(min(ys) * fy, 1), round(max(xs) * fx, 1), round(max(ys) * fy, 1)]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("batch")
@@ -37,7 +56,9 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--device", default="gpu:0")
     ap.add_argument("--allow-180", action="store_true", help="apply the model's 180 degree answer on scans")
+    add_cfg_args(ap)
     a = ap.parse_args()
+    per_axis = bool((load_cfg(a.batch, a.sets).get("tsr") or {}).get("crop_boxes", False))
     from paddleocr import DocImgOrientationClassification, TableClassification, TableStructureRecognition
     bd = batch_dir(a.batch)
     db = DB(bd / "tables.db")
@@ -80,13 +101,13 @@ def main() -> None:
             tokens = s.get("structure") or []
             h = "".join(x for x in tokens if x not in ("<html>", "</html>", "<body>", "</body>"))
             g = grid.from_html(h)
-            # cell boxes (upright crop pixels) in the same order as the td tokens
             boxes = s.get("bbox") or []
+            ih, iw = img.shape[:2]
             for cell, b in zip(sorted(g["cells"], key=lambda c: (c["r"], c["c"])), boxes):
-                xs, ys = [float(v) for v in b[0::2]], [float(v) for v in b[1::2]]
-                cell["box"] = [min(xs), min(ys), max(xs), max(ys)]
+                cell["box"] = cell_box(b, iw, ih, per_axis)
             db.put(t["id"], "tsr", bool(g["cells"]), {"grid": g, "kind": kind, "score": float(s.get("structure_score", 0)),
-                                                   "html": h, "order": "ltr"}, seconds=time.time() - t0)
+                                                   "html": h, "order": "ltr", **({"boxes": "crop"} if per_axis else {})},
+                   seconds=time.time() - t0)
         except Exception as e:
             db.put(t["id"], "tsr", False, None, error=f"error: {str(e)[:200]}", seconds=time.time() - t0)
         if i % 20 == 0:
