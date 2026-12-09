@@ -12,7 +12,9 @@ default none); serial_ltr_sources (sources whose serial or index column may give
 exclude_batches (pages of these batches are never picked; batch1 always); skip_pages (page ids left out by hand,
 e.g. after the eye check of the contact sheets); fallback {kind: kind} (who gets the places of a kind that cannot
 be filled; default the nearest kind in the list with the same source); near_share (near repeats across the split,
-default 0.4, null for off; see Near repeats below).
+default 0.4, null for off; see Near repeats below); sources (more page pools for this batch, each a folder
+DATA_ROOT/mining/<name> with layout.jsonl, pages.jsonl and images/ and an inventory file
+DATA_ROOT/tables/r3/inventory/<name>.jsonl; default none, so the pool is GASTAT and Umm Al-Qura only).
 Options of a kind override max_per_pdf, max_tables_per_page, max_rows, max_cols, max_cells and prefer_cells for that
 kind only (null turns a cap off). max_per_pdf counts the batch's pages of a PDF, so a kind with a higher cap may
 take more pages of a PDF than the others, never fewer. Cells of a table: rows x columns, rows being the larger of
@@ -120,7 +122,7 @@ DROP = ("tid", "pid", "source", "pdf", "page", "page_id", "group", "sample", "we
         "page_seconds", "in_batch1", "in_batch2", "rotation")
 DEFAULTS = {"max_per_pdf": 2, "max_tables_per_page": 3, "max_rows": 45, "max_cols": 14, "max_cells": None,
             "prefer_cells": None, "serial_ltr_sources": None, "exclude_batches": [], "skip_pages": [], "fallback": {},
-            "dedupe_batches": None, "near_share": 0.4}
+            "dedupe_batches": None, "near_share": 0.4, "sources": []}
 NOT_DEDUPE = ("_copy", "_boxes", "uitest", "phototest")
 MIN_TOKENS = 8
 MIN_LETTERS = 40
@@ -463,6 +465,8 @@ def row_for(pool: Pool, rows: list[dict], kind: str, filt: str, ks: list[int], s
 
 def pick(batch: str, cfg: dict) -> list[dict]:
     pc = {**DEFAULTS, **(cfg.get("r3_pick") or {})}
+    for s in pc["sources"]:
+        SOURCES.setdefault(s, DATA / "mining" / s)
     kinds = [list(k) for k in pc["kinds"]]
     for k in kinds:
         if k[3] not in FILTERS:
