@@ -24,6 +24,9 @@ the text stays Gemini's (no reading matches the PDF); "unmatched" -> no change. 
 their result. The table result keeps the check's counts as "pdf_rows", and the gemini_only note counts only the
 cells still read by Gemini alone, split into numbers, text and empty cells.
 Also only with decide.pdf_number_rows (R3 batches):
+- A "digits_match" cell of Arabic-Indic digits whose form differs from the PDF's only in its separators starts with
+  T's separator rule (pdfnumbers.separator_default: ٫ where the PDF token holds ٫, else ","),
+  not with Gemini's text; it stays blue with the "form" flag, whose note names the rule and Gemini's text.
 - A cell settled by "vote" or by a rule ("rule: ...") whose row verdict is "differs": when one of its readings
   (Gemini, Nuqta, AIN, in that order) equals the PDF token in digits and printed form (the row check's own test,
   digit script not compared), that reading becomes the text, how "rule: <reader> matches the PDF row", with a
@@ -319,8 +322,12 @@ def pdf_number_rows(db: DB, t, g: dict, flags: list, layer: tuple | None = None,
             c["how"] = "gemini+pdf row"
         elif v["verdict"] == "digits_match":
             c["how"] = "gemini+pdf row (digits)"
-            flags.append({"r": c["r"], "c": c["c"], "kind": "form", "note": f"PDF prints {v['pdf_form']}",
-                          "choice": v["pdf_form"]})
+            note = f"PDF prints {v['pdf_form']}"
+            sep = None if c.get("lines") else pdfnumbers.separator_default(c["text"] or "", v["pdf"])
+            if sep:
+                note += f"; separator set by T's rule (Gemini wrote {c['text']})"
+                c["text"] = sep
+            flags.append({"r": c["r"], "c": c["c"], "kind": "form", "note": note, "choice": v["pdf_form"]})
         elif v["verdict"] == "differs" and not any(f.get("kind") == "digits" and (f.get("r"), f.get("c")) ==
                                                    (c["r"], c["c"]) for f in flags):
             flags.append({"r": c["r"], "c": c["c"], "kind": "digits",

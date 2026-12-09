@@ -6,11 +6,17 @@
 Writes into <dir>:
   r3_tables.jsonl     one row per table, the fields of request 1.5 plus group_name, page_image, table_box_in_page,
                       source_doc_type, has_spans, header_rows, mirror_layout (final.mirror: label columns on both
-                      sides, the bilingual mirror layout, saved by the review page; false when not saved)
+                      sides, the bilingual mirror layout, saved by the review page; false when not saved), styled
+                      (final.styled: the style kinds the person ticked in the review page, a list of strings, empty
+                      when none or not saved)
   images/<id>.png     the table cut from the page image at full resolution and turned upright (as export.py)
   pages/<page>.png    the page each table comes from
   hashes.jsonl        id, sha256 of the table image file, 64-bit dHash (16 hex digits) for the overlap check
   export_report.md    counts, and every table left out with its reason
+
+The label is r3_format.to_html of r3_format.delivered(final): the R3 label rules (tatweel dropped, a percent value
+number first) are applied on export, whatever the review page stored; the tables entry, languages and the other
+fields are worked out from that same grid. A batch named twice in --batches is read once.
 
 Which tables go out: status reviewed and final.by is a name in the people file (a person saved it in the review
 page). The people file (YAML, default DATA_ROOT/tables/r3/people.yaml, read by read_people) maps the names of the
@@ -33,9 +39,14 @@ of the sha1 of the series string in DATA_ROOT/doc9_gastat/manifest.jsonl (matche
 series; a GASTAT PDF that is not in the manifest or has no series keeps "gastat:<pdf stem>". An Umm Al-Qura group
 is the gazette issue, "ummalqura:<pdf stem>", named "issue <pdf stem>". Any other source gets
 "<source>:<pdf stem>". language is "ar"; languages is
-["ar", "en"] when the table has at least 3 Latin words and they are at least 10% of the words with letters (a
-word is a run without spaces; Latin = two or more Latin letters, Arabic = any Arabic letter). The tables.db files
-are opened read-only.
+["ar", "en"] or ["ar", "fr"] when the table has at least 3 Latin words and they are at least 10% of the words with
+letters (a word is a run without spaces; Latin = two or more Latin letters, Arabic = any Arabic letter). The Latin
+words are French ("fr") when more of them are French markers than English markers, else English: a French marker is
+a word with a French accented letter (é è ê ë à â î ï ô û ù ü ç œ) or a French function word (le, la, les, des, du,
+de, et, au, aux, une, pour, par, sur, dans, l'..., d'...), an English marker an English function word (the, of,
+and, in, for, to, by, from, at, on, per). This reads a table's headers well when they hold a few function words or
+accents; a French table of bare nouns with no accent ("Total", "Population") is taken as English. The tables.db
+files are opened read-only.
 
 --photos (default none: no photo is read, the output is the same as without the option) uses the phone photos of
 printed pages that r3_photos.py accepted (DATA_ROOT/tables/<batch>/photos/photos.jsonl, status accepted, after
@@ -83,7 +94,10 @@ LICENCE = {
 DOC_TYPE = {"gastat": "statistical_bulletin", "ummalqura": "official_gazette"}
 REHEARSAL = "REHEARSAL ONLY: eval rows without a second check were let through (--dry-run-allow-unchecked). " \
             "This output must not be delivered."
-LATIN = re.compile(r"[A-Za-z].*[A-Za-z]")
+LATIN = re.compile(r"[A-Za-zÀ-ÿœŒ].*[A-Za-zÀ-ÿœŒ]")
+FRENCH_LETTER = re.compile(r"[éèêëàâîïôûùüçœ]", re.I)
+FRENCH_WORDS = {"le", "la", "les", "des", "du", "de", "et", "au", "aux", "une", "pour", "par", "sur", "dans"}
+ENGLISH_WORDS = {"the", "of", "and", "in", "for", "to", "by", "from", "at", "on", "per"}
 ARABIC = re.compile(r"[؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿]")
 
 
@@ -149,11 +163,15 @@ def dhash(img) -> str:
 
 def languages(g: dict) -> list[str] | None:
     words = " ".join([str(g.get("caption") or "")] + [" ".join(r3_format.cell_lines(c)) for c in g["cells"]]).split()
-    latin = sum(1 for w in words if LATIN.search(w))
+    latin = [w for w in words if LATIN.search(w)]
     arabic = sum(1 for w in words if ARABIC.search(w))
-    if latin >= 3 and latin >= 0.1 * (latin + arabic):
-        return ["ar", "en"]
-    return None
+    if len(latin) < 3 or len(latin) < 0.1 * (len(latin) + arabic):
+        return None
+    bare = [re.sub(r"[^\w']", "", w.lower()) for w in latin]
+    fr = sum(1 for w, b in zip(latin, bare) if FRENCH_LETTER.search(w) or b in FRENCH_WORDS or
+             re.match(r"[ld]'\w", b))
+    en = sum(1 for b in bare if b in ENGLISH_WORDS)
+    return ["ar", "fr"] if fr > en else ["ar", "en"]
 
 
 def source_text(rec: dict, k: int, page_image: str) -> str:
@@ -227,7 +245,7 @@ def main() -> None:
     rows, hashes, left, seen = [], [], Counter(), Counter()
     left_ids: dict[str, list[str]] = {}
     n_photo, no_file = 0, []
-    for batch in a.batches:
+    for batch in dict.fromkeys(a.batches):
         path = DATA / "tables" / batch / "tables.db"
         if not path.exists():
             raise SystemExit(f"no tables.db for {batch}: {path}")
@@ -270,9 +288,10 @@ def main() -> None:
             page_image = f"pages/{t['page']}.png"
             if not (out / page_image).exists():
                 shutil.copyfile(local(p["image"]), out / page_image)
-            meta = r3_format.table_meta(final)
-            row = {"id": rid, "image": f"images/{rid}.png", "text": r3_format.to_html(final), "language": "ar"}
-            langs = languages(final)
+            label = r3_format.delivered(final)
+            meta = r3_format.table_meta(label)
+            row = {"id": rid, "image": f"images/{rid}.png", "text": r3_format.to_html(label), "language": "ar"}
+            langs = languages(label)
             if langs:
                 row["languages"] = langs
             row.update({
@@ -284,7 +303,8 @@ def main() -> None:
                 "tables": [{k: meta[k] for k in ("dir", "row_header", "totals_row")}],
                 "page_image": page_image, "table_box_in_page": [x0, y0, x1, y1],
                 "source_doc_type": DOC_TYPE[rec["source"]], "has_spans": meta["has_spans"],
-                "header_rows": meta["header_rows"], "mirror_layout": bool(final.get("mirror"))})
+                "header_rows": meta["header_rows"], "mirror_layout": bool(final.get("mirror")),
+                "styled": [str(x) for x in final.get("styled") or [] if isinstance(x, str)]})
             shot = []
             for ph in shots.get(t["id"], []):
                 if (phdir / ph["crop"]).is_file():
@@ -326,7 +346,7 @@ def main() -> None:
             f.write(json.dumps(h) + "\n")
     rep = [REHEARSAL, ""] if a.dry_run_allow_unchecked else []
     by_split = Counter(r["split"] for r in rows)
-    rep += [f"# R3 export: {', '.join(a.batches)}", "",
+    rep += [f"# R3 export: {', '.join(dict.fromkeys(a.batches))}", "",
             f"Tables in the databases: {sum(seen.values())} ({', '.join(f'{b} {n}' for b, n in seen.items())})",
             f"Exported: {len(rows)} (train {by_split['train']}, eval {by_split['eval']}; "
             f"eval without a second check {sum(1 for r in rows if r['split'] == 'eval' and not r['checked_by'])})",

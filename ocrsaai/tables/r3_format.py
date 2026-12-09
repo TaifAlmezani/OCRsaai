@@ -22,19 +22,72 @@ tables, text outside cells and caption.
 
 table_meta gives the JSONL `tables` entry (dir, row_header, totals_row) plus has_spans and header_rows for the
 quota counts. row_header, when not saved: at least half of the body rows start (the cell covering column 0) with
-a header cell. totals_row, when not saved: a body row whose label (its cells that are not numbers) matches the
-total words of decide.TOTAL.
+a header cell. totals_row, when not saved: a body row with a total label. R3 has its own rule here (decide.TOTAL,
+the rule of batch 1 and 2, stays as it is): a cell of the row that is not a number, has at most TOTAL_WORDS words
+and, with tatweel and tashkeel taken out, holds إجمالي in any alef or hamza form (الإجمالي, الأجمالي, اجمالي,
+إجمالية, with و or ب before it), مجموع or المجموع, or the word total in any case, as a whole word; or whose first
+word is الجملة. So "تجارة الجملة" (wholesale trade) and a totals word inside running prose in a long cell do not
+count.
+
+Label rules of R3 (T, 9 Dec): tatweel (U+0640) is dropped, and a percent value is written number first (%13.5 is
+13.5%, -%8.4 is -8.4%, ٪١٣٫٥ is ١٣٫٥٪): PERCENT_FIRST finds a % or ٪, with an optional sign before it, directly
+followed (spaces allowed) by a number and not preceded by a digit or separator. delivered(g) is the grid with
+these rules applied to every cell line and the caption; the export writes delivered(final), so every delivered
+table follows them whatever the review page stored. The saved grid and to_html stay as they are (gemini.py and the
+review page use to_html too). rule_breaks(g) lists the cells and caption that break them; the checker fails such a
+row.
 """
 from __future__ import annotations
 
 import html as htmllib
+import re
 from html.parser import HTMLParser
 
-from .decide import TOTAL, as_number
+from .decide import as_number
 from .grid import norm_space
 
 TAGS = {"table", "caption", "thead", "tbody", "tr", "th", "td", "br"}
 ATTRS = {"table": {"dir"}, "th": {"rowspan", "colspan"}, "td": {"rowspan", "colspan"}}
+TATWEEL = "\u0640"
+TASHKEEL = re.compile("[\u064B-\u0652\u0670\u0640]")
+TOTAL_WORDS = 6
+TOTAL = re.compile(r"(?<![\u0621-\u064A])[وب]?(?:ال)?(?:[إأاآ]جمالي(?:ة|ات)?|مجموع)(?![\u0621-\u064A])|\btotal\b", re.I)
+DIGITS = "0-9\u0660-\u0669\u06F0-\u06F9"
+PERCENT_FIRST = re.compile(rf"(?<![{DIGITS}.,\u066B\u066C])([-\u2013\u2212+]?)([%\u066A])\s*"
+                           rf"([{DIGITS}](?:[{DIGITS}.,\u066B\u066C]*[{DIGITS}])?)(?![{DIGITS}%\u066A])")
+
+
+def deliver_text(s: str) -> str:
+    return PERCENT_FIRST.sub(r"\1\3\2", s.replace(TATWEEL, ""))
+
+
+def delivered(g: dict) -> dict:
+    """The grid as delivered: the R3 label rules applied to every cell line and the caption (see the doc)."""
+    out = dict(g)
+    cells = []
+    for c in g["cells"]:
+        c = dict(c)
+        c["text"] = deliver_text(str(c.get("text") or ""))
+        if c.get("lines"):
+            c["lines"] = [deliver_text(str(x)) for x in c["lines"]]
+        cells.append(c)
+    out["cells"] = cells
+    if g.get("caption"):
+        out["caption"] = deliver_text(str(g["caption"]))
+    return out
+
+
+def rule_breaks(g: dict) -> list[str]:
+    out = []
+    texts = [("caption", str(g.get("caption") or ""))]
+    texts += [(f"row {c['r'] + 1}, column {c['c'] + 1}", " ".join(cell_lines(c))) for c in g["cells"]]
+    for where, t in texts:
+        if TATWEEL in t:
+            out.append(f"tatweel in {where}")
+        m = PERCENT_FIRST.search(t)
+        if m:
+            out.append(f"percent sign before the number in {where}: {m.group(0).strip()}")
+    return out
 
 
 def direction(g: dict) -> str:
@@ -267,9 +320,15 @@ def starts_with_header(g: dict, r: int) -> bool:
     return False
 
 
+def is_total_label(text: str) -> bool:
+    words = TASHKEEL.sub("", text).split()
+    if not words or len(words) > TOTAL_WORDS or as_number(text) is not None:
+        return False
+    return words[0] == "الجملة" or bool(TOTAL.search(" ".join(words)))
+
+
 def is_totals_row(g: dict, r: int) -> bool:
-    label = " ".join(c.get("text") or "" for c in g["cells"] if c["r"] == r and as_number(c.get("text") or "") is None)
-    return bool(TOTAL.search(label))
+    return any(is_total_label(" ".join(cell_lines(c))) for c in g["cells"] if c["r"] == r)
 
 
 def table_meta(g: dict) -> dict:

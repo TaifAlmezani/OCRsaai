@@ -366,7 +366,7 @@ def test_export_photos(batch, monkeypatch, tmp_path):
     reg = batch / "tables" / "r3" / "splits.json"
     reg.parent.mkdir(parents=True)
     reg.write_text(json.dumps({"seed": 20261206, "groups": {f"gastat:{s}": {"split": "train"}
-                                                            for s in ("P0", "P1", "S0")}}))
+                                                            for s in ("P0", "P1")}}))
     base = export(batch, monkeypatch, tmp_path / "e0")
     ph = batch / "tables" / "ph" / "photos"
     (ph / "crops").mkdir(parents=True)
@@ -402,7 +402,7 @@ def test_export_photos(batch, monkeypatch, tmp_path):
     add = export(batch, monkeypatch, tmp_path / "e3", "--photos", "add")
     ids = [r["id"] for r in add]
     assert ids == ["R3_P1_t0", "R3_P1_t0_ph1", "R3_P1_t0_ph2", "R3_P2_t0", "R3_P2_t1", "R3_P2_t1_ph1", "R3_P3_t0",
-                   "R3_P3_t0_ph1", "R3_S1_t0"]
+                   "R3_P3_t0_ph1"]
     assert {r["id"]: r["capture"] for r in add}["R3_P1_t0"] == "digital"
     assert check(tmp_path / "e3", monkeypatch) == 0
     assert "Capture: phone photo | 4 |" in (tmp_path / "e3" / "check_report.md").read_text()

@@ -3,28 +3,31 @@ plus our own checks, and counts it against the R3 quantities.
 
   python -m ocrsaai.tables.r3_check <dir>
 
-Per row: the line parses as JSON; every required field of 1.5 is present and not empty (checked_by may be null
-only on train rows); id starts with "R3_" and is unique; the image file exists inside the folder and opens; text
-is exactly one table that r3_format.from_html reads with no problem (dir rtl or ltr, only the allowed tags and
-attributes, every row the same width after spans, no overlapping cells); tables has one entry, its dir equals
-the HTML's, row_header and totals_row are true or false; labeller differs from checked_by; split is train or
-eval; label_method and capture are values the request lists; languages, when present, is a list; conditions, when
-present, is a list of strings, and it is required (may be empty) on a phone_photo row; any "<img" is a figure tag
-of the pattern in 1.1. Over all rows: no group on both sides of the split, no two rows with the same
-image bytes. The same table must not be on both sides of the split either (the receiver runs near-duplicate checks):
-two rows with the same text, or the same content key (r3_pick.content_key on the label's cell words: the sorted
-number tokens when there are 8 or more, else with the Arabic and Latin letter counts when there are 40 letters or
-more, else no key), or near-duplicate images (dHash within 4 bits) are an error when their splits differ and a
-warning when they are on the same side. So are near repeats (the same table in another edition, most numbers the
-same): the rule of r3_pick (module doc, Near repeats) on the label, its number rows being the HTML rows, each the
-number tokens of its cells in column order. Two rows are a near repeat when both labels have at least 20 number
+Per row: the line parses as JSON; every required field of 1.5 is present and not empty (checked_by may be null only
+on train rows); id starts with "R3_" and is unique; the image file exists inside the folder and opens; text is
+exactly one table that r3_format.from_html reads with no problem (dir rtl or ltr, only the allowed tags and
+attributes, every row the same width after spans, no overlapping cells); tables has one entry, its dir equals the
+HTML's, row_header and totals_row are true or false; labeller differs from checked_by; split is train or eval and is
+the side the seed rule gives the row's group (r3_export.draw: the registry DATA_ROOT/tables/r3/splits.json only ever
+records that draw, so the draw is the registered side and the folder alone is enough to check it); no cell or
+caption breaks the R3 label rules (r3_format.rule_breaks: tatweel, a percent sign before its number); styled, when
+present, is a list of strings; label_method and capture are values the request lists; languages, when present, is a
+list; conditions, when present, is a list of strings, and it is required (may be empty) on a phone_photo row; any
+"<img" is a figure tag of the pattern in 1.1. Over all rows: no group on both sides of the split, no two rows with
+the same image bytes. The same table must not be on both sides of the split either (the receiver runs near-duplicate
+checks): two rows with the same text, or the same content key (r3_pick.content_key on the label's cell words: the
+sorted number tokens when there are 8 or more, else with the Arabic and Latin letter counts when there are 40
+letters or more, else no key), or near-duplicate images (dHash within 4 bits) are an error when their splits differ
+and a warning when they are on the same side. So are near repeats (the same table in another edition, most numbers
+the same): the rule of r3_pick (module doc, Near repeats) on the label, its number rows being the HTML rows, each
+the number tokens of its cells in column order. Two rows are a near repeat when both labels have at least 20 number
 pairs and the shared pairs are at least --near-share (default r3_pick's 0.4) of the larger label's pairs; pairs
 already reported as the same text or the same key are not reported again.
 
 The quota part counts the rows against R3 (b) and (d): total, left to right, eval with a second checker, spans or
-several header rows, row-header column, totals row, capture mix, tables per source, groups per split. Spans and
-header rows are read from the HTML, row_header and totals_row from the tables field. Styled tables cannot be
-counted from the label and are not counted.
+several header rows, row-header column, totals row, styled, capture mix, tables per source, groups per split.
+Spans and header rows are read from the HTML, row_header and totals_row from the tables field, styled tables (a
+row whose styled list is not empty) from the styled field the export writes from the review page's tick.
 
 Prints the report, writes <dir>/check_report.md, exits 1 when any row fails.
 """
@@ -41,7 +44,7 @@ from pathlib import Path
 import cv2
 
 from . import pdfnumbers, r3_format
-from .r3_export import REHEARSAL, dhash
+from .r3_export import REHEARSAL, dhash, draw
 from .r3_pick import DEFAULTS, Near, content_key, number_pairs, number_rows
 
 REQUIRED = ["id", "image", "text", "language", "source", "licence", "labeller", "checked_by", "label_method",
@@ -49,7 +52,7 @@ REQUIRED = ["id", "image", "text", "language", "source", "licence", "labeller", 
 METHODS = {"person", "pdf_text_layer+person_order", "renderer", "model+person"}
 CAPTURES = {"digital", "scan", "phone_photo"}
 FIGURE = re.compile(r'<img src="images/bbox_(\d+)_(\d+)_(\d+)_(\d+)\.jpg" />')
-QUOTA = {"total": (800, 2000), "ltr": (320, 800), "eval": (200, 500), "spans": (240, 600)}
+QUOTA = {"total": (800, 2000), "ltr": (320, 800), "eval": (200, 500), "spans": (240, 600), "styled": (150, 500)}
 
 
 def figure_ok(text: str) -> bool:
@@ -99,6 +102,7 @@ def check_row(r: dict, root: Path) -> tuple[list[str], dict | None]:
         bad += [f"html: {p}" for p in g["problems"]]
         if g["dir"] not in ("rtl", "ltr"):
             bad.append("dir is not rtl or ltr")
+        bad += r3_format.rule_breaks(g)
     tabs = r.get("tables")
     if tabs is not None:
         if not isinstance(tabs, list) or len(tabs) != 1 or not isinstance(tabs[0], dict):
@@ -114,6 +118,10 @@ def check_row(r: dict, root: Path) -> tuple[list[str], dict | None]:
         bad.append("labeller and checked_by are the same")
     if "split" in r and r["split"] not in ("train", "eval"):
         bad.append(f"split {r['split']!r} is not train or eval")
+    elif "split" in r and isinstance(r.get("group"), str) and r["group"] and r["split"] != draw(r["group"]):
+        bad.append(f"split {r['split']} is not the side the seed rule gives group {r['group']} ({draw(r['group'])})")
+    if "styled" in r and not (isinstance(r["styled"], list) and all(isinstance(x, str) for x in r["styled"])):
+        bad.append("styled is not a list of strings")
     if "label_method" in r and r["label_method"] not in METHODS:
         bad.append(f"label_method {r['label_method']!r} is not one the request lists")
     if "capture" in r and r["capture"] not in CAPTURES:
@@ -251,6 +259,7 @@ def main() -> None:
     spans = sum(1 for m in meta.values() if m["has_spans"] or m["header_rows"] >= 2)
     rowh = sum(1 for t in tabs if t.get("row_header") is True)
     tot = sum(1 for t in tabs if t.get("totals_row") is True)
+    styled = sum(1 for r in rows if isinstance(r.get("styled"), list) and r["styled"])
     cap = Counter(r.get("capture") for r in rows)
     src = Counter(str(r.get("group", "")).split(":")[0] for r in rows)
     groups = defaultdict(set)
@@ -275,7 +284,7 @@ def main() -> None:
             line("Capture: digital", cap["digital"], n, "digital + scan about 2/3", ""),
             line("Capture: scan", cap["scan"], n, "", ""),
             line("Capture: phone photo", cap["phone_photo"], n, "about 1/3", ""),
-            line("Styled (kinds we lack)", 0, None, "150 (not counted from labels)", 500)]
+            line("Styled", styled, n, QUOTA["styled"][0], QUOTA["styled"][1])]
     rep += [line(f"Source: {s}", c, n, "", "") for s, c in src.most_common()]
     rep += [line(f"Groups: {s}", len(groups[s]), n_groups, "eval about 25%" if s == "eval" else "", "")
             for s in ("train", "eval")]

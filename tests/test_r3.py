@@ -185,7 +185,7 @@ def run_check(tmp_path, rows, monkeypatch):
 
 
 def test_check_folder(tmp_path, monkeypatch):
-    rows = [good_row(tmp_path, "R3_a_t0"), good_row(tmp_path, "R3_b_t0", "eval", "gastat:bbb")]
+    rows = [good_row(tmp_path, "R3_a_t0"), good_row(tmp_path, "R3_b_t0", "eval", "gastat:e10")]
     code, rep = run_check(tmp_path, rows, monkeypatch)
     assert code == 0 and "Rows that fail: 0" in rep
     code, rep = run_check(tmp_path, rows + [good_row(tmp_path, "R3_c_t0", "eval", "gastat:aaa")], monkeypatch)
@@ -204,17 +204,17 @@ NUMS = "".join(f"<tr><td>{n}</td></tr>" for n in ("1,250", "3.5", "980", "12", "
 
 def test_check_same_table_across_the_split(tmp_path, monkeypatch):
     a = {**good_row(tmp_path, "R3_a_t0"), "text": f'<table dir="ltr"><tbody>{NUMS}</tbody></table>'}
-    b = {**good_row(tmp_path, "R3_b_t0", "eval", "gastat:bbb"),
+    b = {**good_row(tmp_path, "R3_b_t0", "eval", "gastat:e10"),
          "text": f'<table dir="ltr"><tbody><tr><td>x</td></tr>{NUMS}</tbody></table>'}
     code, rep = run_check(tmp_path, [a, b], monkeypatch)
     assert code == 1 and "R3_a_t0: the same numbers (content key) as R3_b_t0, which is on the other side" in rep
     c = {**good_row(tmp_path, "R3_c_t0"), "text": a["text"]}
     code, rep = run_check(tmp_path, [a, c], monkeypatch)
     assert code == 0 and "R3_a_t0 and R3_c_t0 have the same text, both train" in rep
-    d = {**good_row(tmp_path, "R3_d_t0", "eval", "gastat:ddd"), "text": a["text"]}
+    d = {**good_row(tmp_path, "R3_d_t0", "eval", "gastat:e12"), "text": a["text"]}
     code, rep = run_check(tmp_path, [a, d], monkeypatch)
     assert code == 1 and "the same text as R3_d_t0" in rep
-    e = good_row(tmp_path, "R3_e_t0", "eval", "gastat:eee")
+    e = good_row(tmp_path, "R3_e_t0", "eval", "gastat:e14")
     img = cv2.imread(str(tmp_path / "images" / "R3_a_t0.png"))
     img[0, 0] = 255 - img[0, 0]
     cv2.imwrite(str(tmp_path / "images" / "R3_e_t0.png"), img)
@@ -234,7 +234,7 @@ def price_rows(first_year, years, seed=0):
 
 def test_check_near_repeat_across_the_split(tmp_path, monkeypatch):
     a = {**good_row(tmp_path, "R3_a_t0"), "text": f'<table dir="ltr"><tbody>{price_rows(2009, 14)}</tbody></table>'}
-    b = {**good_row(tmp_path, "R3_b_t0", "eval", "gastat:bbb"),
+    b = {**good_row(tmp_path, "R3_b_t0", "eval", "gastat:e10"),
          "text": f'<table dir="ltr"><tbody>{price_rows(2012, 14)}</tbody></table>'}
     code, rep = run_check(tmp_path, [a, b], monkeypatch)
     assert code == 1 and "R3_b_t0: most of the numbers (" in rep and "as R3_a_t0, which is on the other side" in rep
@@ -244,7 +244,7 @@ def test_check_near_repeat_across_the_split(tmp_path, monkeypatch):
     c = {**good_row(tmp_path, "R3_c_t0"), "text": b["text"]}
     code, rep = run_check(tmp_path, [a, c], monkeypatch)
     assert code == 0 and "R3_a_t0 and R3_c_t0 have most of the numbers" in rep and "both train" in rep
-    d = {**good_row(tmp_path, "R3_d_t0", "eval", "gastat:ddd"),
+    d = {**good_row(tmp_path, "R3_d_t0", "eval", "gastat:e12"),
          "text": f'<table dir="ltr"><tbody>{price_rows(2009, 14, seed=5)}</tbody></table>'}
     code, rep = run_check(tmp_path, [a, d], monkeypatch)
     assert code == 0 and "most of the numbers" not in rep
@@ -278,3 +278,119 @@ def test_group_of_series_issue_and_fallback(tmp_path, monkeypatch):
     assert r3_export.group_of({"source": "gastat", "pdf": str(root / "raw" / "zzz.pdf")}) == ("gastat:zzz", "zzz")
     assert r3_export.group_of({"source": "ummalqura", "pdf": "/x/mining/ummalqura/pdf/4684.pdf"}) == \
         ("ummalqura:4684", "issue 4684")
+
+
+def test_checker_enforces_seeded_split(tmp_path, monkeypatch):
+    group = next(f"gastat:{i}" for i in range(1000) if r3_export.draw(f"gastat:{i}") == "eval")
+    row = {**good_row(tmp_path, group=group), "split": "train"}
+    bad, _ = r3_check.check_row(row, tmp_path)
+    assert any("is not the side the seed rule gives group" in b for b in bad), bad
+    code, rep = run_check(tmp_path, [row], monkeypatch)
+    assert code == 1 and "split train is not the side the seed rule gives" in rep
+    code, _ = run_check(tmp_path, [{**row, "split": "eval", "checked_by": "C01"}], monkeypatch)
+    assert code == 0
+
+
+@pytest.mark.parametrize("text,out", [
+    ("%13.5", "13.5%"), ("-%8.4", "-8.4%"), ("٪١٣٫٥", "١٣٫٥٪"), ("-٪٨٫٤", "-٨٫٤٪"), ("% 1,250.5", "1,250.5%"),
+    ("13.5%", "13.5%"), ("نسبة %", "نسبة %"), ("(%)", "(%)"), ("النمو %12 سنويا", "النمو 12% سنويا"),
+    ("الأســم", "الأسم"), ("حليب بـودرة %3", "حليب بودرة 3%"),
+])
+def test_label_rules_tatweel_and_percent(text, out):
+    assert r3_format.deliver_text(text) == out
+
+
+def test_delivered_grid_and_checker_fail_rows_that_break_the_label_rules(tmp_path):
+    g = {"dir": "rtl", "caption": "نسـبة النمو", "cells": [cell(0, 0, "البـند", th=True), cell(0, 1, "%", th=True),
+                                                           cell(1, 0, "أ", lines=["أ", "ب"]), cell(1, 1, "-%8.4")]}
+    d = r3_format.delivered(g)
+    assert r3_format.rule_breaks(d) == [] and len(r3_format.rule_breaks(g)) == 3
+    assert to_text(d) == ["البند", "%", "أ ب", "-8.4%"] and d["caption"] == "نسبة النمو"
+    assert g["cells"][3]["text"] == "-%8.4"
+    for body, reason in (("%13.5", "percent sign before the number in row 1, column 1: %13.5"),
+                         ("حليب بـودرة", "tatweel in row 1, column 1")):
+        r = {**good_row(tmp_path), "text": f'<table dir="ltr"><tbody><tr><td>{body}</td></tr></tbody></table>'}
+        assert reason in r3_check.check_row(r, tmp_path)[0]
+
+
+def to_text(g):
+    return [c["text"] for c in sorted(g["cells"], key=lambda c: (c["r"], c["c"]))]
+
+
+def totals_grid(label):
+    return {"dir": "rtl", "cells": [cell(0, 0, "البند", th=True), cell(0, 1, "القيمة", th=True),
+                                    cell(1, 0, "أ"), cell(1, 1, "5"), cell(2, 0, label), cell(2, 1, "5")]}
+
+
+@pytest.mark.parametrize("label,total", [
+    ("الأجمالي", True), ("الإجمالي", True), ("اجمالي", True), ("الإجمـالي", True), ("إجمالي القروض", True),
+    ("المجموع", True), ("الجملة", True), ("الجملة العامة", True), ("Total", True), ("Grand total / الإجمالي", True),
+    ("تجارة الجملة", False), ("تجارة الجملة والتجزئة", False), ("مجموعة السلع", False), ("السلع", False),
+    ("ارتفع إجمالي القروض في نهاية العام بنسبة كبيرة مقارنة بالعام السابق", False),
+])
+def test_totals_row_rule_of_r3(label, total):
+    from ocrsaai.tables import decide
+    assert r3_format.table_meta(totals_grid(label))["totals_row"] is total
+    assert r3_format.table_meta({**totals_grid(label), "totals_row": not total})["totals_row"] is (not total)
+    assert bool(decide.TOTAL.search("تجارة الجملة")) and not decide.TOTAL.search("الأجمالي")
+
+
+@pytest.mark.parametrize("words,langs", [
+    (["Population totale", "Taux de chômage", "Nombre des établissements"], ["ar", "fr"]),
+    (["Répartition par région", "Total", "Année"], ["ar", "fr"]),
+    (["Population of the region", "Total", "Rate by sex"], ["ar", "en"]),
+    (["Total", "Number"], None),
+])
+def test_languages_tells_french_from_english(words, langs):
+    g = {"dir": "rtl", "cells": [cell(0, i, w) for i, w in enumerate(words)] + [cell(1, 0, "السكان")]}
+    assert r3_export.languages(g) == langs
+
+
+def tiny_batch(root, monkeypatch, final):
+    from ocrsaai.tables import common
+    from ocrsaai.tables.db import DB
+    data = root / "data"
+    batch_dir = data / "tables" / "tiny"
+    batch_dir.mkdir(parents=True)
+    page = data / "page.png"
+    cv2.imwrite(str(page), np.full((100, 100, 3), 255, np.uint8))
+    db = DB(batch_dir / "tables.db")
+    db.add_page({"id": "P", "source": "gastat", "pdf": str(data / "one.pdf"), "page": 1}, "ok", image=str(page),
+                size=[100, 100])
+    db.add_table("P_t0", "P", 0, [0, 0, 100, 100], "", 1.0)
+    db.set_table("P_t0", status="reviewed", final=final)
+    db.c.close()
+    (data / "people.yaml").write_text("A: L01\n")
+    monkeypatch.setattr(common, "DATA", data)
+    monkeypatch.setattr(common, "HOST_DATA", data)
+    monkeypatch.setattr(r3_export, "DATA", data)
+    monkeypatch.setattr(r3_export, "SPLITS", data / "splits.json")
+    monkeypatch.setattr(r3_export, "MANIFEST", data / "none.jsonl")
+    return data
+
+
+def test_export_applies_label_rules_writes_styled_and_reads_a_batch_once(tmp_path, monkeypatch):
+    assert r3_export.draw("gastat:one") == "train"
+    final = {"dir": "rtl", "by": "A", "styled": ["zebra_rows", "highlighted_cell"], "cells": [
+        cell(0, 0, "البـند", th=True), cell(0, 1, "التغير", th=True),
+        cell(1, 0, "Taux de croissance"), cell(1, 1, "%13.5"),
+        cell(2, 0, "Part des exportations"), cell(2, 1, "-٪٨٫٤"),
+        cell(3, 0, "الأجمالي"), cell(3, 1, "5")]}
+    data = tiny_batch(tmp_path, monkeypatch, final)
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["r3_export", "--batches", "tiny", "tiny", "--out", str(out),
+                                      "--people", str(data / "people.yaml")])
+    r3_export.main()
+    rows = [json.loads(x) for x in (out / "r3_tables.jsonl").read_text().splitlines()]
+    assert [r["id"] for r in rows] == ["R3_P_t0"]
+    row = rows[0]
+    assert "ـ" not in row["text"] and "<td>13.5%</td>" in row["text"] and "<td>-٨٫٤٪</td>" in row["text"]
+    assert row["styled"] == ["zebra_rows", "highlighted_cell"] and row["languages"] == ["ar", "fr"]
+    assert row["tables"][0]["totals_row"] is True
+    monkeypatch.setattr(sys, "argv", ["r3_check", str(out)])
+    with pytest.raises(SystemExit) as e:
+        r3_check.main()
+    rep = (out / "check_report.md").read_text()
+    assert e.value.code == 0, rep
+    assert "| Styled | 1 | 100.0% | 150 | 500 |" in rep
+    assert "styled is not a list of strings" in r3_check.check_row({**row, "styled": "zebra_rows"}, out)[0]

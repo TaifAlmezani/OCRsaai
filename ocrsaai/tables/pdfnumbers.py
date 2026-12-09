@@ -12,10 +12,11 @@ left-to-right order (c reversed for dir rtl, colspans taken by their left edge).
 holding several numbers ("48 31"; "1 250" counts as one), is not checked (unmatched).
 Printed form: digits in Latin, spaces removed; the part from the first to the last digit is compared as it is
 (separators , . ٫ ٬ are different marks), and the marks outside it as present or not (minus, brackets, %, plus),
-because their side changes with the writing direction. ٪ counts as %, – and − as a minus. Digit script is not
-compared: these PDFs often store Latin digits that the font draws as Arabic-Indic ones. Such a font also draws the
-stored "." as the Arabic decimal separator (Umm Al-Qura, checked at 600 DPI), so when the label writes Arabic-Indic
-digits and the text layer Latin ones, the PDF's "." is read as ٫.
+because their side changes with the writing direction. Brackets are told apart as a pair, an opening one alone and a
+closing one alone, so "5)" or "(5" is not the printed form of "(5)". ٪ counts as %, – and − as a minus. Digit
+script is not compared: these PDFs often store Latin digits that the font draws as Arabic-Indic ones. Such a font
+also draws the stored "." as the Arabic decimal separator (Umm Al-Qura, checked at 600 DPI), so when the label
+writes Arabic-Indic digits and the text layer Latin ones, the PDF's "." is read as ٫.
 
 Rows: label rows and PDF rows that hold numbers are aligned in order (dynamic programming; a pair counts only when
 at least half of the shorter row's numbers are equal), so missing, extra and wrapped rows on either side are
@@ -46,6 +47,11 @@ turned, its page is rotated, the text layer has no digits under the box, or it h
 says why. Glyph codes: when no word under the box is a number token and more than 30% of its characters are
 unmapped glyphs ("(cid:20)", the inventory's text_broken share), the reason is GLYPHS; such a text layer gives the
 PDF grid digits that are glyph numbers, not printed digits (Umm Al-Qura: "(cid:20)" is the digit 1).
+
+Separator rule (T, 9 Dec; separator_default, used by decide.py for a "digits_match" cell): in a label of
+Arabic-Indic digits whose printed form differs from the PDF's only in its separators, each separator that differs
+is written ٫ (U+066B) when the PDF token itself holds ٫ at that place, and "," otherwise (the PDF has "." or ",").
+Separators that already agree stay. Umm Al-Qura prints a comma-shaped mark between thousands.
 
 Rows of the table (result "layout"; nothing is changed, the caller only flags). Numbers are label rows counted from
 1, as the review page shows them. Paired rows (strong or weak) are the anchors.
@@ -81,6 +87,7 @@ TO_ARABIC = str.maketrans(LATIN, "٠١٢٣٤٥٦٧٨٩")
 TO_PERSIAN = str.maketrans(LATIN, "۰۱۲۳۴۵۶۷۸۹")
 MIRROR = str.maketrans("()", ")(")
 VERDICTS = ("match", "digits_match", "differs", "unmatched")
+SEPARATORS = ",.٫٬"
 GLYPHS = "text layer is glyph codes (cid)"
 
 
@@ -96,7 +103,7 @@ def form_of(s: str) -> tuple | None:
     if not at:
         return None
     out = s[:at[0]] + s[at[-1] + 1:]
-    return s[at[0]:at[-1] + 1], "-" in out, "(" in out or ")" in out, "%" in out, "+" in out
+    return s[at[0]:at[-1] + 1], "-" in out, "".join(ch for ch in "()" if ch in out), "%" in out, "+" in out
 
 
 def backwards(s: str) -> str:
@@ -133,7 +140,31 @@ def written_as(form: tuple, label: str) -> str:
     if pct:
         mark = "٪" if "٪" in lab else "%"
         s = mark + s if lab[:1] in "%٪" else s + mark
+    if brackets == "(":
+        return "(" + s
+    if brackets == ")":
+        return s + ")"
     return f"({s})" if brackets else s
+
+
+def separator_default(label: str, pdf: str) -> str | None:
+    """The label with T's separator rule for Arabic-Indic numbers (see the doc), or None when it does not apply."""
+    if not re.search("[٠-٩]", label) or re.search("[0-9]", label):
+        return None
+    a, b = form_of(label), form_of(as_printed(pdf, label))
+    if not a or not b or a[1:] != b[1:] or len(a[0]) != len(b[0]) or a[0] == b[0]:
+        return None
+    if any(x != y and not (x in SEPARATORS and y in SEPARATORS) for x, y in zip(a[0], b[0])):
+        return None
+    raw = form_of(pdf)[0]
+    at = [i for i, ch in enumerate(label) if not ch.isspace()]
+    first = next(k for k, i in enumerate(at) if DIGIT.match(label[i]))
+    out = list(label)
+    for k, (x, y) in enumerate(zip(a[0], b[0])):
+        if x != y:
+            out[at[first + k]] = "٫" if raw[k] == "٫" else ","
+    new = "".join(out)
+    return new if new != label else None
 
 
 def read_words(pdf_path: str, page_no: int, box, size) -> tuple[list[dict], str]:

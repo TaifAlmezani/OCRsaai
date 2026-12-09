@@ -422,3 +422,51 @@ def test_layout_flags_in_decide(data, monkeypatch):
         {"kind": "structure", "note": "rows: label row 3 and the 1 PDF number row after label row 2 do not line up"}]
     off = decide_with(data, monkeypatch, rows, [r[:] for r in WIDE_PRINTED], False)
     assert not [f for f in off["flags"] if f["kind"] == "structure"]
+
+
+def test_form_of_requires_both_parentheses():
+    assert pdfnumbers.form_of("5)") != pdfnumbers.form_of("(5)") != pdfnumbers.form_of("(5")
+    assert pdfnumbers.form_of("(5)") == pdfnumbers.form_of("( 5 )")
+    for label in ("5)", "(5"):
+        rows = [["a", label], ["b", "6"], ["c", "7"], ["d", "8"]]
+        res = pdfnumbers.check(grid(rows), pdf([["(5)"], ["6"], ["7"], ["8"]], x0=200))
+        assert res["cells"][(0, 1)]["verdict"] == "digits_match" and res["cells"][(0, 1)]["pdf_form"] == "(5)"
+    rows = [["a", "(5)"], ["b", "6"], ["c", "7"], ["d", "8"]]
+    res = pdfnumbers.check(grid(rows), pdf([["5)"], ["6"], ["7"], ["8"]], x0=200))
+    assert res["cells"][(0, 1)]["verdict"] == "digits_match" and res["cells"][(0, 1)]["pdf_form"] == "5)"
+
+
+@pytest.mark.parametrize("label,printed,default", [
+    ("١,٢٥٠", "١٫٢٥٠", "١٫٢٥٠"),
+    ("١,٢٥٠", "1.250", "١,٢٥٠"),
+    ("١٬٢٥٠", "1.250", "١,٢٥٠"),
+    ("١٬٢٥٠", "1٫250", "١٫٢٥٠"),
+])
+def test_separator_rule_sets_the_default_of_a_blue_cell(data, monkeypatch, label, printed, default):
+    tr = str.maketrans("0123456789,", "٠١٢٣٤٥٦٧٨٩,")
+    rows = [r[:2] for r in BODY]
+    for r in rows[1:]:
+        r[1] = r[1].translate(tr)
+    rows[1][1] = label
+    pdf_rows = [[r[0], r[1].replace(",", ".")] for r in PRINTED]
+    pdf_rows[0][1] = printed
+    d = decide_with(data, monkeypatch, rows, pdf_rows, True)
+    c = cell_of(d, 1, 1)
+    assert c["how"] == "gemini+pdf row (digits)" and c["text"] == default
+    f = [f for f in d["flags"] if (f.get("r"), f.get("c")) == (1, 1)]
+    assert [x["kind"] for x in f] == ["form"]
+    assert ("separator set by T's rule" in f[0]["note"]) == (default != label)
+    off = decide_with(data, monkeypatch, rows, pdf_rows, False)
+    assert cell_of(off, 1, 1)["text"] == label
+
+
+def test_separator_rule_leaves_other_forms_alone():
+    assert pdfnumbers.separator_default("٢,٥", "2.5") is None
+    assert pdfnumbers.separator_default("٢,٢", "٢٫٢") == "٢٫٢"
+    assert pdfnumbers.separator_default("١,٢٣٤٫٥", "١٬٢٣٤٫٥") is None
+    assert pdfnumbers.separator_default("١٬٢٣٤٫٥", "1,234.5") == "١,٢٣٤٫٥"
+    assert pdfnumbers.separator_default("١ ٢٣٤٬٥", "1234٫5") == "١ ٢٣٤٫٥"
+    assert pdfnumbers.separator_default("١٢٣٤٬٥", "1234٫5") == "١٢٣٤٫٥"
+    assert pdfnumbers.separator_default("1,250", "1٫250") is None
+    assert pdfnumbers.separator_default("(١,٢٥٠)", "1٫250") is None
+    assert pdfnumbers.separator_default("١,٢٥٠", "1,250") is None
