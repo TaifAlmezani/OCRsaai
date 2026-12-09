@@ -15,7 +15,11 @@ image bytes. The same table must not be on both sides of the split either (the r
 two rows with the same text, or the same content key (r3_pick.content_key on the label's cell words: the sorted
 number tokens when there are 8 or more, else with the Arabic and Latin letter counts when there are 40 letters or
 more, else no key), or near-duplicate images (dHash within 4 bits) are an error when their splits differ and a
-warning when they are on the same side.
+warning when they are on the same side. So are near repeats (the same table in another edition, most numbers the
+same): the rule of r3_pick (module doc, Near repeats) on the label, its number rows being the HTML rows, each the
+number tokens of its cells in column order. Two rows are a near repeat when both labels have at least 20 number
+pairs and the shared pairs are at least --near-share (default r3_pick's 0.4) of the larger label's pairs; pairs
+already reported as the same text or the same key are not reported again.
 
 The quota part counts the rows against R3 (b) and (d): total, left to right, eval with a second checker, spans or
 several header rows, row-header column, totals row, capture mix, tables per source, groups per split. Spans and
@@ -36,9 +40,9 @@ from pathlib import Path
 
 import cv2
 
-from . import r3_format
+from . import pdfnumbers, r3_format
 from .r3_export import REHEARSAL, dhash
-from .r3_pick import content_key
+from .r3_pick import DEFAULTS, Near, content_key, number_pairs, number_rows
 
 REQUIRED = ["id", "image", "text", "language", "source", "licence", "labeller", "checked_by", "label_method",
             "group", "split", "capture", "doc_type", "tables"]
@@ -130,7 +134,17 @@ def label_key(text: str) -> str | None:
     return content_key([{"text": w} for c in g["cells"] for w in (c.get("text") or "").split()])["key"]
 
 
-def twins(rows: list[dict], dh: dict) -> tuple[list[tuple[str, str, str]], list[str]]:
+def label_pairs(text: str) -> set[str]:
+    """The number pairs of a row's label: per HTML row, the number tokens of its cells in column order."""
+    g = r3_format.from_html(text or "")
+    rows: dict[int, list] = defaultdict(list)
+    for c in sorted(g["cells"], key=lambda c: (c["r"], c["c"])):
+        rows[c["r"]] += [w["text"] for w in pdfnumbers.tokens_of([{"text": w} for w in (c.get("text") or "").split()])]
+    return number_pairs(number_rows(list(rows.values())))
+
+
+def twins(rows: list[dict], dh: dict, near_share: float | None = DEFAULTS["near_share"]
+          ) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Pairs of rows that hold the same table: (id, other id, how) for pairs on different sides of the split, and
     warnings for pairs on the same side."""
     by_text, by_key = defaultdict(list), defaultdict(list)
@@ -148,6 +162,16 @@ def twins(rows: list[dict], dh: dict) -> tuple[list[tuple[str, str, str]], list[
             for i, x in enumerate(ids):
                 for y in ids[i + 1:]:
                     pairs.add((x, y, how))
+    if near_share:
+        near, done = Near(near_share), {frozenset(p[:2]) for p in pairs}
+        for r in rows:
+            rid = str(r.get("id"))
+            if isinstance(r.get("text"), str) and r["text"]:
+                mine = label_pairs(r["text"])
+                for share, other, _ in near.match(mine):
+                    if frozenset((other, rid)) not in done:
+                        pairs.add((other, rid, f"most of the numbers ({share:.0%} of the number pairs)"))
+                near.add(mine, rid, None)
     keys = sorted(dh)
     for i, x in enumerate(keys):
         for y in keys[i + 1:]:
@@ -170,6 +194,8 @@ def line(name: str, n: int, total: int | None, minimum, target) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
+    ap.add_argument("--near-share", type=float, default=DEFAULTS["near_share"],
+                    help="near repeats: share of number pairs (0 turns the rule off)")
     a = ap.parse_args()
     root = Path(a.dir)
     fails: dict[str, list[str]] = defaultdict(list)
@@ -209,7 +235,7 @@ def main() -> None:
         if len(same) > 1:
             for k in same:
                 fails[k].append(f"same image as {', '.join(x for x in same if x != k)}")
-    bad, warn = twins(rows, dh)
+    bad, warn = twins(rows, dh, a.near_share)
     for x, y, how in bad:
         fails[x].append(f"{how} as {y}, which is on the other side of the split")
         fails[y].append(f"{how} as {x}, which is on the other side of the split")

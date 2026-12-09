@@ -223,6 +223,39 @@ def test_check_same_table_across_the_split(tmp_path, monkeypatch):
     assert r3_check.label_key('<table dir="ltr"><tbody><tr><td>1</td></tr></tbody></table>') is None
 
 
+def price_rows(first_year, years, seed=0):
+    import random
+    out = ""
+    for y in range(first_year, first_year + years):
+        rng = random.Random(f"{seed}:{y}")
+        out += f"<tr><td>{y}</td>" + "".join(f"<td>{rng.uniform(2, 9.99):.2f}</td>" for _ in range(13)) + "</tr>"
+    return out
+
+
+def test_check_near_repeat_across_the_split(tmp_path, monkeypatch):
+    a = {**good_row(tmp_path, "R3_a_t0"), "text": f'<table dir="ltr"><tbody>{price_rows(2009, 14)}</tbody></table>'}
+    b = {**good_row(tmp_path, "R3_b_t0", "eval", "gastat:bbb"),
+         "text": f'<table dir="ltr"><tbody>{price_rows(2012, 14)}</tbody></table>'}
+    code, rep = run_check(tmp_path, [a, b], monkeypatch)
+    assert code == 1 and "R3_b_t0: most of the numbers (" in rep and "as R3_a_t0, which is on the other side" in rep
+    rtl = {**b, "text": b["text"].replace('dir="ltr"', 'dir="rtl"'), "tables": [{**b["tables"][0], "dir": "rtl"}]}
+    code, rep = run_check(tmp_path, [a, rtl], monkeypatch)
+    assert code == 1 and "most of the numbers" in rep
+    c = {**good_row(tmp_path, "R3_c_t0"), "text": b["text"]}
+    code, rep = run_check(tmp_path, [a, c], monkeypatch)
+    assert code == 0 and "R3_a_t0 and R3_c_t0 have most of the numbers" in rep and "both train" in rep
+    d = {**good_row(tmp_path, "R3_d_t0", "eval", "gastat:ddd"),
+         "text": f'<table dir="ltr"><tbody>{price_rows(2009, 14, seed=5)}</tbody></table>'}
+    code, rep = run_check(tmp_path, [a, d], monkeypatch)
+    assert code == 0 and "most of the numbers" not in rep
+    monkeypatch.setattr(sys, "argv", ["r3_check", str(tmp_path), "--near-share", "0"])
+    with open(tmp_path / "r3_tables.jsonl", "w") as f:
+        f.write(json.dumps(a) + "\n" + json.dumps(b) + "\n")
+    with pytest.raises(SystemExit) as e:
+        r3_check.main()
+    assert e.value.code == 0
+
+
 def test_group_of_series_issue_and_fallback(tmp_path, monkeypatch):
     import hashlib
     from ocrsaai.tables import common

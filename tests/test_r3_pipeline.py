@@ -631,7 +631,42 @@ def test_content_key_rules():
 def keyed(pool, rows):
     out = pool / "tables" / "r3" / "inventory" / "content_keys.jsonl"
     common.write_jsonl(out, [{"source": "gastat", "pdf": f"gastat/raw/{n}.pdf", "page": 1, "k": k, "box": box,
-                              "key": key, "n_tokens": 9, "ar": 0, "lat": 0, "why": ""} for n, k, box, key in rows])
+                              "key": key, "n_tokens": 9, "ar": 0, "lat": 0, "why": "", "rows": nums}
+                             for n, k, box, key, *more in rows for nums in [more[0] if more else []]])
+
+
+def series(first_year, years, seed=0, changed=()):
+    """Number rows of a price time series: year and 13 prices between 2.00 and 9.99, the same prices for the same
+    year whatever the first year; rows in changed get other prices."""
+    import random
+    out = []
+    for y in range(first_year, first_year + years):
+        rng = random.Random(f"{seed}:{y}:{y in changed}")
+        out.append([str(y)] + [f"{rng.uniform(2, 9.99):.2f}" for _ in range(13)])
+    return r3_pick.number_rows(out)
+
+
+def test_near_repeat_measure():
+    a = r3_pick.number_pairs(series(2009, 14))
+    near = r3_pick.Near(0.4)
+    near.add(a, "a", "train")
+    shifted = r3_pick.number_pairs(series(2011, 14, changed={2022}))
+    assert near.match(shifted)[0][:2][1] == "a" and 0.7 < near.match(shifted)[0][0] < 0.9
+    half = r3_pick.number_pairs(series(2016, 14))
+    assert 0.4 <= near.match(half)[0][0] < 0.6
+    back = r3_pick.number_pairs(r3_pick.number_rows([[t[::-1] for t in reversed(r)] for r in series(2009, 14)]))
+    assert back == a
+    other = series(2009, 14, seed=1)
+    assert near.match(r3_pick.number_pairs(other)) == []
+    assert len({t for r in other for t in r} & {t for r in series(2009, 14) for t in r}) > 20
+    small = r3_pick.Near(0.4)
+    serial = r3_pick.number_rows([[str(i), "500"] for i in range(1, 10)])
+    small.add(r3_pick.number_pairs(serial), "s", "train")
+    assert small.match(r3_pick.number_pairs(serial)) == []
+    assert r3_pick.rows_of([{"text": "2.5", "x0": 50, "x1": 60, "top": 10, "bottom": 20},
+                            {"text": "2021", "x0": 5, "x1": 20, "top": 11, "bottom": 21},
+                            {"text": "السعر", "x0": 70, "x1": 90, "top": 10, "bottom": 20},
+                            {"text": "7", "x0": 5, "x1": 20, "top": 40, "bottom": 50}]) == [["1202", "25"], ["7"]]
 
 
 def test_r3_pick_refuses_a_table_picked_before(pool):
@@ -653,6 +688,45 @@ def test_r3_pick_refuses_a_table_picked_before(pool):
     assert "- gastat__a_p0001_t0 repeats r3old: gastat__z_p0001_t0" in \
         (common.batch_dir("rp") / "pick_report.md").read_text()
     assert "gastat__a_p0001" in {r["id"] for r in r3_pick.pick("rp", pick_cfg(dedupe_batches=[]))}
+
+
+def test_r3_pick_refuses_a_near_repeat_across_the_split(pool):
+    keyed(pool, [("a", 0, [10, 10, 90, 60], "n9:a", series(2009, 14))])
+    rows = {r["id"]: r for r in r3_pick.pick("rp", pick_cfg())}
+    side = rows["gastat__a_p0001"]["split"]
+    other = "eval" if side == "train" else "train"
+    old = common.batch_dir("r3old")
+    page = {"id": "gastat__z_p0001", "source": "gastat", "pdf": "gastat/raw/z.pdf", "page": 1, "layout_wh": [100, 140],
+            "tables_layout": [[5, 5, 50, 50]], "split": other}
+    common.write_jsonl(old / "pages.jsonl", [page])
+    (old / "tables.db").write_bytes(b"")
+    keyed(pool, [("a", 0, [10, 10, 90, 60], "n9:a", series(2009, 14)),
+                 ("z", 0, [5, 5, 50, 50], "n9:z", series(2011, 14, changed={2020}))])
+    rows = {r["id"] for r in r3_pick.pick("rp", pick_cfg())}
+    rep = (common.batch_dir("rp") / "pick_report.md").read_text()
+    assert "gastat__a_p0001" not in rows
+    assert f"- gastat__a_p0001_t0 repeats r3old: gastat__z_p0001_t0 (" in rep and f"{other} against {side})" in rep
+    assert "gastat__a_p0001" in {r["id"] for r in r3_pick.pick("rp", pick_cfg(near_share=None))}
+    assert "gastat__a_p0001" in {r["id"] for r in r3_pick.pick("rp", pick_cfg(near_share=0.95))}
+    common.write_jsonl(old / "pages.jsonl", [{**page, "split": side}])
+    assert "gastat__a_p0001" in {r["id"] for r in r3_pick.pick("rp", pick_cfg())}
+    rep = (common.batch_dir("rp") / "pick_report.md").read_text()
+    assert "same side of the split (at least 40% of the number pairs shared, kept): 1." in rep
+    assert f"- gastat__a_p0001_t0 nearly repeats r3old: gastat__z_p0001_t0 (" in rep and f"both {side})" in rep
+    keyed(pool, [("a", 0, [10, 10, 90, 60], "n9:a", series(2009, 14)),
+                 ("z", 0, [5, 5, 50, 50], "n9:z", series(2009, 14, seed=7))])
+    common.write_jsonl(old / "pages.jsonl", [page])
+    assert "gastat__a_p0001" in {r["id"] for r in r3_pick.pick("rp", pick_cfg())}
+
+
+def test_r3_pick_reads_number_rows_missing_from_the_cache(pool):
+    out = pool / "tables" / "r3" / "inventory" / "content_keys.jsonl"
+    common.write_jsonl(out, [{"source": "ummalqura", "pdf": "ummalqura/raw/u.pdf", "page": 1, "k": 0,
+                              "box": [10, 10, 90, 40], "key": "n9:old", "n_tokens": 9, "ar": 0, "lat": 0, "why": ""}])
+    rec = r3_pick.Keys().of("ummalqura", "ummalqura/raw/u.pdf", 1, 0, [10, 10, 90, 40], [100, 140], True)
+    assert rec["rows"] == [] and rec["why"] == "scan"
+    assert len(out.read_text().splitlines()) == 2 and "rows" in r3_pick.Keys().rows[
+        r3_pick.Keys.ident("ummalqura/raw/u.pdf", 1, [10, 10, 90, 40])]
 
 
 def test_r3_pick_computes_and_caches_keys_of_scans(pool):

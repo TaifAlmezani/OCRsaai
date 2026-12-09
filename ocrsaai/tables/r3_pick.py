@@ -11,7 +11,8 @@ prefer_cells [lo, hi] (pages whose own tables all have lo to hi cells are taken 
 default none); serial_ltr_sources (sources whose serial or index column may give an ltr hint; default all);
 exclude_batches (pages of these batches are never picked; batch1 always); skip_pages (page ids left out by hand,
 e.g. after the eye check of the contact sheets); fallback {kind: kind} (who gets the places of a kind that cannot
-be filled; default the nearest kind in the list with the same source).
+be filled; default the nearest kind in the list with the same source); near_share (near repeats across the split,
+default 0.4, null for off; see Near repeats below).
 Options of a kind override max_per_pdf, max_tables_per_page, max_rows, max_cols, max_cells and prefer_cells for that
 kind only (null turns a cap off). max_per_pdf counts the batch's pages of a PDF, so a kind with a higher cap may
 take more pages of a PDF than the others, never fewer. Cells of a table: rows x columns, rows being the larger of
@@ -70,6 +71,22 @@ table on a page of exclude_batches or dedupe_batches (default: every DATA_ROOT/t
 and tables.db, except this batch and folders whose name ends with _copy, _boxes, uitest or phototest); the report
 lists every refused page with the table it repeats.
 
+Near repeats: GASTAT prints the same table again in the next edition with a month added or a year dropped, or with
+the page break in another place, so the numbers are mostly but not all the same. Each table also gets its number
+rows (pdfnumbers.token_rows on the number tokens, each token reduced as for the key) and from them its number pairs:
+every two numbers that stand next to each other in a printed row, unordered (so direction and back-to-front text
+layers do not matter), distinct. Two tables are a near repeat when both have at least NEAR_MIN_PAIRS (20) pairs and
+the pairs they share are at least near_share of the pairs of the larger one. Single numbers are not enough: price
+tables hold values from a narrow range, and two different tables of one bulletin shared up to 61% of their distinct
+numbers, while their pairs share at most 0.15. Measured on the 308 tables of r3p1 and r3b1 (127 with 20 or more
+pairs, 8,001 pairs of tables): 13 pairs share 0.67 to 0.97 (the same price table one edition later, the same time
+series with overlapping years, in two series groups for 5 of them), 3 share 0.42 to 0.50 (the same time series
+with the page break elsewhere, half the rows the same), the next share 0.34 or less, and no two pages of one PDF
+reach 0.2. The default near_share 0.4 sits in that gap. A page is refused when one of its tables is a near repeat of
+a table on the other side of the split (picked or seen as above); near repeats on the same side are kept and
+listed in the report. near_share null turns the rule off. The number rows are kept in the cache rows ("rows");
+a cached row without them is read again from the PDF and appended.
+
 Row of pages.jsonl: the fields of pick.row_for without direction_hint (id, source, pdf, page, kind, reason,
 n_tables, rotation, scan, layout_wh, tables_layout, dropped_boxes [], src) plus image, table_dirs {"<k>": "rtl" |
 "ltr" | "unsure"}, table_dir_why {"<k>": [reasons]}, table_inventory {"<k>": inventory row with styled = its
@@ -103,10 +120,11 @@ DROP = ("tid", "pid", "source", "pdf", "page", "page_id", "group", "sample", "we
         "page_seconds", "in_batch1", "in_batch2", "rotation")
 DEFAULTS = {"max_per_pdf": 2, "max_tables_per_page": 3, "max_rows": 45, "max_cols": 14, "max_cells": None,
             "prefer_cells": None, "serial_ltr_sources": None, "exclude_batches": [], "skip_pages": [], "fallback": {},
-            "dedupe_batches": None}
+            "dedupe_batches": None, "near_share": 0.4}
 NOT_DEDUPE = ("_copy", "_boxes", "uitest", "phototest")
 MIN_TOKENS = 8
 MIN_LETTERS = 40
+NEAR_MIN_PAIRS = 20
 ARABIC = re.compile(r"[\u0621-\u064a\u0671-\u06d3\ufb50-\ufdff\ufe70-\ufefc]")
 LATIN = re.compile(r"[A-Za-z]")
 KIND_KEYS = ("max_per_pdf", "max_tables_per_page", "max_rows", "max_cols", "max_cells", "prefer_cells")
@@ -312,6 +330,43 @@ def content_key(words: list[dict]) -> dict:
     return out
 
 
+def number_rows(rows: list[list[str]]) -> list[list[str]]:
+    """Rows of number tokens reduced to their digits, each the smaller way of forwards and backwards."""
+    return [[min(k, k[::-1]) for k in (pdfnumbers.key_of(t) for t in r) if k] for r in rows]
+
+
+def number_pairs(rows: list[list[str]]) -> set[str]:
+    """Distinct unordered pairs of numbers next to each other in a row."""
+    return {"|".join(sorted(p)) for r in rows for p in zip(r, r[1:])}
+
+
+def rows_of(words: list[dict]) -> list[list[str]]:
+    """Number rows of a table from the positioned words of its text layer."""
+    return number_rows([[t["text"] for t in r] for r in pdfnumbers.token_rows(pdfnumbers.tokens_of(words))])
+
+
+class Near:
+    """Tables seen so far by their number pairs, to find near repeats of a new one (see the module doc)."""
+
+    def __init__(self, share: float):
+        self.share, self.seen, self.index = share, [], defaultdict(list)
+
+    def add(self, pairs: set[str], name: str, side) -> None:
+        if len(pairs) < NEAR_MIN_PAIRS:
+            return
+        for p in pairs:
+            self.index[p].append(len(self.seen))
+        self.seen.append((len(pairs), name, side))
+
+    def match(self, pairs: set[str]) -> list[tuple[float, str, object]]:
+        """[(share, name, side)] of the seen tables this one nearly repeats, highest share first."""
+        if len(pairs) < NEAR_MIN_PAIRS:
+            return []
+        common: Counter = Counter(i for p in pairs for i in self.index.get(p, ()))
+        out = [(n / max(len(pairs), self.seen[i][0]), self.seen[i][1], self.seen[i][2]) for i, n in common.items()]
+        return sorted((m for m in out if m[0] >= self.share), key=lambda m: -m[0])
+
+
 class Keys:
     """Content keys of tables, read from the cache file and computed from the PDF when missing (then appended)."""
 
@@ -325,7 +380,7 @@ class Keys:
 
     def of(self, source: str, pdf: str, page: int, k: int, box, layout_wh, scan: bool) -> dict:
         i = self.ident(pdf, page, box)
-        if i in self.rows:
+        if i in self.rows and "rows" in self.rows[i]:
             return self.rows[i]
         if scan:
             words, why = [], "scan"
@@ -335,7 +390,8 @@ class Keys:
             except Exception as e:
                 words, why = [], f"error: {str(e)[:80]}"
         rec = {"source": source, "pdf": i[0], "page": page, "k": k, "box": list(i[2]),
-               **(content_key(words) if not why else {"n_tokens": 0, "ar": 0, "lat": 0, "key": None, "why": why})}
+               **(content_key(words) if not why else {"n_tokens": 0, "ar": 0, "lat": 0, "key": None, "why": why}),
+               "rows": rows_of(words) if not why else []}
         self.rows[i] = rec
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as f:
@@ -427,6 +483,7 @@ def pick(batch: str, cfg: dict) -> list[dict]:
             left[why] += 1
     keys = Keys()
     seen: dict[str, str] = {}
+    near = Near(pc["near_share"]) if pc["near_share"] else None
     for b in sorted(set(pc["exclude_batches"]) | set(dedupe_batches(batch, pc["dedupe_batches"])) - {batch}):
         for row in read_jsonl(DATA / "tables" / b / "pages.jsonl"):
             if not row.get("tables_layout") or not row.get("layout_wh"):
@@ -434,7 +491,10 @@ def pick(batch: str, cfg: dict) -> list[dict]:
             for k, kr in enumerate(keys.page(row)):
                 if kr["key"]:
                     seen.setdefault(kr["key"], f"{b}: {row['id']}_t{k}")
+                if near:
+                    near.add(number_pairs(kr["rows"]), f"{b}: {row['id']}_t{k}", row.get("split"))
     refused: list[tuple[str, str]] = []
+    near_kept: list[tuple[str, str]] = []
     taken: dict[str, dict] = {}
     per_pdf: Counter = Counter()
     got: Counter = Counter()
@@ -463,14 +523,27 @@ def pick(batch: str, cfg: dict) -> list[dict]:
                 left[why.split(":")[0]] += 1
                 continue
             row = row_for(pool, inv[pid], name, filt, ks, ser)
-            mine = [(k, kr["key"]) for k, kr in enumerate(keys.page(row)) if kr["key"]]
+            krs = keys.page(row)
+            mine = [(k, kr["key"]) for k, kr in enumerate(krs) if kr["key"]]
             twin = next(((k, seen[key]) for k, key in mine if key in seen), None)
             if twin:
                 left["a table repeats one already picked"] += 1
                 refused.append((f"{pid}_t{twin[0]}", twin[1]))
                 continue
+            pairs = [number_pairs(kr["rows"]) for kr in krs]
+            close = [(k, m) for k, p in enumerate(pairs) for m in (near.match(p) if near else [])]
+            across = next(((k, m) for k, m in close if m[2] != row["split"]), None)
+            if across:
+                left["a table nearly repeats one on the other side of the split"] += 1
+                refused.append((f"{pid}_t{across[0]}", f"{across[1][1]} ({across[1][0]:.0%} of the number pairs, "
+                                                       f"{across[1][2]} against {row['split']})"))
+                continue
+            near_kept.extend((f"{pid}_t{k}", f"{m[1]} ({m[0]:.0%} of the number pairs, both {m[2]})") for k, m in close)
             for k, key in mine:
                 seen.setdefault(key, f"{batch}: {pid}_t{k}")
+            if near:
+                for k, p in enumerate(pairs):
+                    near.add(p, f"{batch}: {pid}_t{k}", row["split"])
             taken[pid] = row
             per_pdf[pdf] += 1
             got[name] += len(ks)
@@ -494,7 +567,7 @@ def pick(batch: str, cfg: dict) -> list[dict]:
             if short <= 0:
                 break
     rows = sorted(taken.values(), key=lambda r: ([k[0] for k in kinds].index(r["kind"]), r["id"]))
-    report(batch, pc, kinds, rows, got, found, moved, left, inv, refused)
+    report(batch, pc, kinds, rows, got, found, moved, left, inv, refused, near_kept)
     return rows
 
 
@@ -506,7 +579,7 @@ def spread(values: list[int]) -> str:
     return f"median {mid:g}, 90th percentile {v[min(len(v) - 1, int(0.9 * len(v)))]}, max {v[-1]}, total {sum(v)}"
 
 
-def report(batch, pc, kinds, rows, got, found, moved, left, inv, refused=()) -> None:
+def report(batch, pc, kinds, rows, got, found, moved, left, inv, refused=(), near_kept=()) -> None:
     by_kind = Counter(r["kind"] for r in rows)
     tables = [(r, t) for r in rows for t in inv[r["id"]]]
     n_kind_tables = Counter(r["kind"] for r, _ in tables)
@@ -560,6 +633,9 @@ def report(batch, pc, kinds, rows, got, found, moved, left, inv, refused=()) -> 
     lines += ["", f"Duplicate guard (content keys, batches {', '.join(dedupe_batches(batch, pc['dedupe_batches'])) or 'none'}"
               f" and exclude_batches): {len(refused)} pages refused."]
     lines += [f"- {a} repeats {b}" for a, b in refused]
+    if pc["near_share"]:
+        lines += ["", f"Near repeats on the same side of the split (at least {pc['near_share']:.0%} of the number pairs"
+                      f" shared, kept): {len(near_kept)}."] + [f"- {a} nearly repeats {b}" for a, b in near_kept]
     (batch_dir(batch) / "pick_report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
