@@ -98,7 +98,8 @@ case "$STEP" in
     log "decide"; "$0" "$B" decide
     log "report"; "$0" "$B" report
     log "done: open the review page with ./tables_r3.sh $B review --no-login --reviewer T" ;;
-  review) "${UV[@]}" --with fastapi --with uvicorn python -m ocrsaai.tables.r3_review "$B" "$@" ;;
+  review) if [ "$B" = all ]; then "${UVT[@]}" --with fastapi --with uvicorn python -m ocrsaai.tables.r3_hub "$@"
+          else "${UVT[@]}" --with fastapi --with uvicorn python -m ocrsaai.tables.r3_review "$B" "$@"; fi ;;
   export) if [[ " $* " == *" --batches "* ]]; then "${UV[@]}" python -m ocrsaai.tables.r3_export "$@"
           else "${UV[@]}" python -m ocrsaai.tables.r3_export --batches "$B" "$@"; fi ;;
   check)  "${UV[@]}" python -m ocrsaai.tables.r3_check "$@" ;;

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>R3: T's pages</title>
+<style>
+  :root { --line: #d5d9e0; --soft: #f3f5f8; --ink: #1c2330; --mute: #667085; --ok: #1a7f4b; --bad: #c0392b; --warn: #b7791f; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.6 -apple-system, "Geeza Pro", "Segoe UI", sans-serif; color: var(--ink); background: #fff; }
+  #wrap { display: grid; grid-template-columns: 300px 1fr; height: 100vh; }
+  #side { border-inline-end: 1px solid var(--line); overflow-y: auto; background: var(--soft); }
+  #side h1 { font-size: 15px; margin: 0; padding: 12px 14px 4px; }
+  #sum { padding: 0 14px 10px; color: var(--mute); font-size: 12px; }
+  .it { display: block; padding: 8px 14px; border-top: 1px solid var(--line); cursor: pointer; text-decoration: none; color: inherit; }
+  .it:hover { background: #e8ecf2; }
+  .it.on { background: #dfe7f5; }
+  .it b { font-size: 13px; }
+  .it .id { direction: ltr; text-align: right; font: 11px ui-monospace, Menlo, monospace; color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 9px; border: 1px solid var(--line); margin-inline-start: 4px; background: #fff; }
+  .tag.ok { color: var(--ok); border-color: var(--ok); }
+  .tag.bad { color: var(--bad); border-color: var(--bad); }
+  .tag.warn { color: var(--warn); border-color: var(--warn); }
+  #main { overflow: hidden; display: grid; grid-template-rows: auto 1fr; }
+  #bar { padding: 8px 14px; border-bottom: 1px solid var(--line); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  #bar .id { direction: ltr; font: 12px ui-monospace, Menlo, monospace; }
+  #bar a, #bar button { font: inherit; padding: 4px 12px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); text-decoration: none; cursor: pointer; }
+  #bar a.go { background: #1f4fbf; color: #fff; border-color: #1f4fbf; }
+  #prob { color: var(--bad); font-size: 12px; }
+  #cols { display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; }
+  #img, #lab { overflow: auto; padding: 12px; }
+  #img { border-inline-end: 1px solid var(--line); background: #eef0f3; }
+  #img img { width: 100%; display: block; background: #fff; }
+  .text { margin: 8px 0; unicode-bidi: plaintext; text-align: start; }
+  .tb { margin: 12px 0; border: 1px solid var(--line); border-radius: 6px; padding: 8px; overflow-x: auto; }
+  .tb.no { border-color: var(--warn); }
+  .tb .st { font-size: 11px; color: var(--mute); direction: ltr; text-align: left; margin-bottom: 6px; }
+  .tb.ok .st { color: var(--ok); }
+  .tb.no .st { color: var(--warn); }
+  .tb table { border-collapse: collapse; font-size: 12px; }
+  .tb td, .tb th { border: 1px solid #b8bec9; padding: 2px 6px; vertical-align: top; }
+  .tb th { background: var(--soft); }
+  .tb caption { font-weight: 600; padding: 4px; }
+  .miss { margin: 12px 0; padding: 10px; border: 1px solid var(--bad); color: var(--bad); border-radius: 6px; direction: ltr; }
+  .fig { margin: 12px 0; padding: 10px; border: 1px dashed var(--line); color: var(--mute); border-radius: 6px; direction: ltr; }
+  @media (max-width: 900px) { #wrap { grid-template-columns: 1fr; height: auto; } #cols { grid-template-columns: 1fr; } #main, #cols, #img, #lab { overflow: visible; } }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <nav id="side"><h1>صفحات المراجعة</h1><div id="sum"></div><div id="list"></div></nav>
+  <section id="main">
+    <div id="bar"></div>
+    <div id="cols"><div id="img"></div><div id="lab"></div></div>
+  </section>
+</div>
+<script>
+let list = [], cur = 0;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;"}[c]));
+const get = u => fetch(u).then(r => r.json());
+const KIND = {review: "مراجعة", audit: "تدقيق"};
+function state(e) {
+  if (e.problems.length) return ["bad", "ناقصة"];
+  if (e.tables_person === e.tables) return ["ok", "حفظتها"];
+  if (e.tables_ok === e.tables) return ["ok", "مؤكدة"];
+  return ["warn", `${e.tables - e.tables_ok} غير مؤكد`];
+}
+function drawList() {
+  const done = list.filter(e => e.tables_person === e.tables).length, bad = list.filter(e => e.problems.length).length;
+  $("sum").textContent = `${list.length} صفحة · حفظت ${done} · ناقصة التسمية ${bad}`;
+  $("list").innerHTML = list.map((e, i) => {
+    const [c, t] = state(e);
+    return `<a class="it${i === cur ? " on" : ""}" onclick="show(${i})"><b>${e.n}. ${KIND[e.kind] || e.kind}</b>` +
+      `<span class="tag">${esc(e.batch)}</span><span class="tag">${e.tables} جدول</span><span class="tag ${c}">${t}</span>` +
+      `<div class="id">${esc(e.page)}</div></a>`;
+  }).join("");
+}
+async function show(i) {
+  cur = i; history.replaceState(null, "", "?n=" + (i + 1)); drawList();
+  const e = list[i], f = await get(`/api/full/${e.batch}/${encodeURIComponent(e.page)}`);
+  if (cur !== i) return;
+  $("bar").innerHTML = `<b>${e.n} من ${list.length}</b><span class="id">${esc(e.page)}</span>` +
+    `<span class="tag">نص الصفحة: ${esc(f.page_text || "لا يوجد")}</span>` +
+    `<button onclick="show(${Math.max(0, i - 1)})">السابقة</button><button onclick="show(${Math.min(list.length - 1, i + 1)})">التالية</button>` +
+    `<a class="go" href="/b/${e.batch}/?page=${encodeURIComponent(e.page)}" target="_blank">تعديل وحفظ</a>` +
+    `<button onclick="reload()">تحديث</button>` +
+    (f.problems.length ? `<span id="prob">ناقص: ${esc(f.problems.join(" · "))}</span>` : "");
+  $("img").innerHTML = `<img src="/b/${e.batch}/img/page/${encodeURIComponent(e.page)}" alt="">`;
+  $("lab").innerHTML = f.blocks.map(b =>
+    b.kind === "text" ? `<div class="text" dir="auto">${b.html}</div>` :
+    b.kind === "table" ? `<div class="tb ${b.ok ? "ok" : "no"}"><div class="st">Table ${b.n} · ${esc(b.state)}</div>${b.html}</div>` :
+    b.kind === "figure" ? `<div class="fig">[${esc(b.text)}]</div>` : `<div class="miss">${esc(b.text)}</div>`).join("");
+  $("lab").scrollTop = 0; $("img").scrollTop = 0;
+}
+async function reload() { list = await get("/api/list"); await show(cur); }
+(async () => {
+  list = await get("/api/list");
+  const n = parseInt(new URLSearchParams(location.search).get("n") || "1", 10);
+  await show(Math.min(list.length, Math.max(1, n)) - 1);
+})();
+</script>
+</body>
+</html>

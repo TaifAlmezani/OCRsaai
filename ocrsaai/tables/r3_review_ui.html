@@ -174,7 +174,8 @@ const $ = id => document.getElementById(id);
 const STYLES = {highlighted_cell: "Highlighted single cell", coloured_column: "Coloured column", coloured_cell: "Coloured single cell",
   header_fill: "Header fill", zebra_rows: "Zebra rows"};
 const DIRNAME = {rtl: "right to left (rtl): first column on the right", ltr: "left to right (ltr): first column on the left"};
-const api = (u, o) => fetch(u, o).then(async r => {
+const BASE = location.pathname.replace(/\/+$/, "");
+const api = (u, o) => fetch(BASE + u, o).then(async r => {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(r.status); e.status = r.status; e.problems = (j.detail && j.detail.problems) || [String(j.detail || r.status)]; throw e; }
   return j;
@@ -218,7 +219,7 @@ async function loadPage() {
   if (page.tables[ti].job !== "first" && page.tables[ti].job !== "second") ti = Math.max(0, page.tables.findIndex(t => !isDone(t)));
   $("pageinfo").textContent = `${qi + 1}/${queue.length} · ${page.id}${page.reserve ? " · reserve" : ""}`;
   $("reason").textContent = `${page.kind}: ${page.reason || ""}`;
-  $("pageimg").src = "/img/page/" + encodeURIComponent(page.id);
+  $("pageimg").src = BASE + "/img/page/" + encodeURIComponent(page.id);
   $("pageimg").onload = drawBoxes;
   renderTable();
   loadPageText();
@@ -311,7 +312,7 @@ function renderTable() {
   if (t.proposal === undefined) t.proposal = t.dir;
   $("tabs").innerHTML = page.tables.map((x, i) => `<button class="${i === ti ? "cur" : ""}" data-i="${i}">Table ${i + 1} ${x.job === "second" ? "· 2nd" : x.job === "first" ? "" : x.job === "machine" ? "· M" : x.job === "draft" ? "· draft" : x.status === "skipped" || x.status === "not_table" ? "–" : "✓"}</button>`).join("");
   $("tabs").querySelectorAll("button").forEach(b => b.onclick = () => { ti = +b.dataset.i; renderTable(); });
-  $("cropimg").src = "/img/table/" + encodeURIComponent(t.id);
+  $("cropimg").src = BASE + "/img/table/" + encodeURIComponent(t.id);
   $("problems").textContent = "";
   $("previewbox").classList.remove("open");
   drawBoxes(); renderJob(t); renderDir(t); renderFields(t);
