@@ -68,6 +68,7 @@
 #            be eval rows without a person (T, 10 Dec; the request's 1.6 wants two people on eval rows);
 #            person_eval_one_check true lets a person-checked eval row out without a second person (open for T).
 # r3_collect Not a batch setting: the R3 batches that ./tables_r3.sh all collect gathers into one folder.
+# r3_augment Not a batch setting: augmented images of the R3 batches; train only, kept out of the R3 minimums.
 
 pick:
   seed: 2
@@ -178,3 +179,12 @@ r3_export:
 r3_collect:                      # ./tables_r3.sh all collect (ocrsaai/tables/r3_collect.py); read only, no upload
   batches: [r3p1, r3b1, r3s1]    # every R3 batch; add a new one here
   out: tables/r3/collected       # relative to DATA_ROOT
+
+r3_augment:                      # ./tables_r3.sh <batch|all> augment (ocrsaai/tables/r3_augment.py); off by default
+  enabled: false                 # or enabled: true in DATA_ROOT/tables/r3/augment.yaml (same keys) to turn it on
+  out: tables/r3/collected/augmented
+  seed: 20261206
+  photo_copies: 2                # augmented copies per accepted phone photo
+  digital_copies: 1              # per digital table (a simulated photo)
+  severity: 1.0                  # scales every transform range, at most 1.5
+  transforms: [geometry, background, light, shadow, print, blur, noise, jpeg]

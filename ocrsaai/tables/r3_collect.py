@@ -59,6 +59,8 @@ folder from the databases; with no change in them every file is the same but the
                          reviews/ stay one row per table. The manifest then also counts per batch the pages, the
                          pages delivered, the tables in them (machine-confirmed apart) and the pages held back by
                          first reason.
+  augmented/             written by r3_augment, not by this step: kept as it is across the rebuild (moved into the
+                         new folder before the swap) and counted in the manifest apart from final
   manifest.json, MANIFEST.md     per batch: tables, with a machine label, checked by a person, edited but not saved,
                          delivered in final, left out of final by reason, spend (sum of results.usd, by result
                          source); over all draft rows: counts by source, direction, split and checked; the licence of
@@ -295,6 +297,11 @@ def manifest_md(m: dict) -> str:
         out += ["", f"Audit of machine-confirmed tables: {a['audit_tables']} queued, {a['saved']} saved by a person: "
                 f"{a['unchanged']} unchanged, {a['changed']} changed"
                 + (f" (at most {a['changed_upper_95']:.0%} changed, 95% upper bound)" if a["saved"] else "") + "."]
+    ag = m.get("augmented") or {}
+    out += ["", f"Augmented images (`augmented/`, r3_augment): {ag.get('rows', 0)} rows"
+            + (" (" + ", ".join(f"{k} {v}" for k, v in sorted(ag["by"].items())) + ")" if ag.get("by") else "")
+            + ". They are train only, carry no label of their own, are not in `final/` and are not counted in "
+            "the R3 minimums."]
     out += ["", f"Reviews kept: {m['reviews']} saved tables in `reviews/reviews.jsonl`, {m['replaced']} earlier "
             "versions in `reviews/replaced.jsonl`.", "", "## Draft rows", ""]
     for k in ("source", "direction", "split", "checked"):
@@ -328,7 +335,7 @@ def main(argv: list[str] | None = None) -> dict:
     out = Path(a.out) if a.out else common.DATA / (st.get("out") or "tables/r3/collected")
     people_file = Path(a.people or r3_export.PEOPLE)
     people = r3_export.read_people(people_file)
-    if out.exists() and any(out.iterdir()) and not (out / "manifest.json").exists():
+    if out.exists() and any(f.name != "augmented" for f in out.iterdir()) and not (out / "manifest.json").exists():
         raise SystemExit(f"{out} is not empty and holds no earlier collect (no manifest.json); nothing was changed")
     tmp = out.with_name(out.name + ".tmp")
     if tmp.exists():
@@ -379,11 +386,16 @@ def main(argv: list[str] | None = None) -> dict:
                        "split": dict(Counter(r["split"] for r in drafts)),
                        "checked": dict(Counter("checked" if r["checked"] else "not checked" for r in drafts))},
              "licence": {s: r3_export.licence_of(s) for s in sources}}
+        aug = read_jsonl(out / "augmented" / "augmented.jsonl") if (out / "augmented").is_dir() else []
+        m["augmented"] = {"rows": len(aug), "by": dict(Counter(f"{r.get('batch')}/{r.get('source_kind')}"
+                                                              for r in aug))}
         (tmp / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1) + "\n")
         (tmp / "MANIFEST.md").write_text(manifest_md(m))
         old = out.with_name(out.name + ".old")
         if old.exists():
             shutil.rmtree(old)
+        if (out / "augmented").is_dir():
+            (out / "augmented").rename(tmp / "augmented")
         if out.exists():
             out.rename(old)
         tmp.rename(out)

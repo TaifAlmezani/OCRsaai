@@ -33,6 +33,10 @@
 #                                     default DATA_ROOT/tables/r3/collected: drafts, person-checked export, reviews,
 #                                     backups of the batch databases (ocrsaai/tables/r3_collect.py; read only, no
 #                                     upload). A batch name in place of all gathers that batch only.
+#   ./tables_r3.sh <batch|all> augment [--photo-copies N] [--digital-copies N] [--severity X] [--transforms a,b]
+#                                     augmented training images of the accepted phone photos and the digital
+#                                     tables, into DATA_ROOT/tables/r3/collected/augmented (ocrsaai/tables/
+#                                     r3_augment.py; off unless r3_augment.enabled is true; no label is changed)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 set -a; source .env; set +a
@@ -103,5 +107,7 @@ case "$STEP" in
   pagetext) "${UVT[@]}" python -m ocrsaai.tables.r3_pagetext "$B" "$@" ;;
   photopack) "${UV[@]}" --with pillow python -m ocrsaai.tables.r3_photos pack "$B" "$@" ;;
   photos) "${UV[@]}" --with pillow python -m ocrsaai.tables.r3_photos intake "$B" "$@" ;;
+  augment) if [ "$B" = all ]; then "${UV[@]}" --with fastapi --with pillow python -m ocrsaai.tables.r3_augment "$@"
+           else "${UV[@]}" --with fastapi --with pillow python -m ocrsaai.tables.r3_augment --batches "$B" "$@"; fi ;;
   *) echo "unknown step $STEP" >&2; exit 1 ;;
 esac
