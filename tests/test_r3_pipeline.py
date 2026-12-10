@@ -558,6 +558,35 @@ def test_r3_pick_extra_source(pool):
     assert r["image"].endswith("mining/xs/images/xs__m_p0001.png")
 
 
+def test_r3_pick_listed_tables_and_pool_without_pages(pool, monkeypatch):
+    import pypdfium2 as pdfium
+    pdf = pool / "jr" / "raw" / "1999" / "A1999001.pdf"
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    doc = pdfium.PdfDocument.new()
+    doc.new_page(100 * 72 / 200 * 4, 140 * 72 / 200 * 4)
+    doc.save(str(pdf))
+    (pool / "mining" / "joradp").mkdir(parents=True)
+    common.write_jsonl(pool / "mining" / "joradp" / "layout.jsonl", [
+        {"pdf": "jr/raw/1999/A1999001.pdf", "page": 1, "w": 100, "h": 140, "rotation": 0, "text_chars": 0, "boxes": []}])
+    common.write_jsonl(pool / "tables" / "r3" / "inventory" / "joradp.jsonl", [
+        {**inv_row("joradp", "A1999001", 1, k, [10, 10 + 60 * k, 90, 60 + 60 * k], dir_guess="rtl"),
+         "pdf": "jr/raw/1999/A1999001.pdf", "tid": f"joradp__A1999001_p0001_t{k}"} for k in range(2)])
+    tags = pool / "jr" / "manifest.json"
+    tags.write_text(json.dumps({"issues": {"A1999001": {"year": 1999, "issue": 1, "url": "u/A1999001"}}}))
+    monkeypatch.setattr(r3_pick, "TAG_FILES", {"joradp": tags})
+    kinds = [["shape_a", "joradp", 9, "listed", {"tables": ["joradp__A1999001_p0001_t1"]}]]
+    rows = r3_pick.pick("rp", pick_cfg(kinds=kinds, sources=["joradp"]))
+    assert [r["id"] for r in rows] == ["joradp__A1999001_p0001"]
+    r = rows[0]
+    assert r["reason"] == "listed: table 1" and r["n_tables"] == 2 and r["group"] == "joradp:A1999001"
+    assert r["src"]["source_url"] == "u/A1999001" and r["src"]["issue"] == 1 and r["src"]["usage"] == "open"
+    assert r["image"] == str(pool / "tables" / "r3" / "pages" / "joradp__A1999001_p0001.png")
+    assert r3_pick.pick("rp", pick_cfg(kinds=[["shape_a", "joradp", 9, "listed", {"tables": ["joradp__x_t0"]}]],
+                                       sources=["joradp"])) == []
+    with pytest.raises(SystemExit):
+        r3_pick.pick("rp", pick_cfg(kinds=[["shape_a", "joradp", 9, "listed"]], sources=["joradp"]))
+
+
 def test_r3_pick_cells_and_preference():
     r = inv_row("gastat", "a", 1, 0, [0, 0, 1, 1])
     assert r3_pick.cells(r) == 20 and r3_pick.cells({**r, "n_body_lines": 30}) == 124

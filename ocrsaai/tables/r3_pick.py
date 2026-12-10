@@ -14,9 +14,15 @@ e.g. after the eye check of the contact sheets); fallback {kind: kind} (who gets
 be filled; default the nearest kind in the list with the same source); near_share (near repeats across the split,
 default 0.4, null for off; see Near repeats below); sources (more page pools for this batch, each a folder
 DATA_ROOT/mining/<name> with layout.jsonl, pages.jsonl and images/ and an inventory file
-DATA_ROOT/tables/r3/inventory/<name>.jsonl; default none, so the pool is GASTAT and Umm Al-Qura only).
+DATA_ROOT/tables/r3/inventory/<name>.jsonl; default none, so the pool is GASTAT and Umm Al-Qura only). A pool
+folder without pages.jsonl (the layout scans of the journals and the Algerian gazette) has its pages rendered like
+GASTAT pages, and their source tags come from the source's own file list (TAG_FILES: per article for the journals,
+with journal, authors, title and CC BY licence for the credit; per issue for the gazette) plus the source's fixed
+tags (SOURCE_TAGS).
 Options of a kind override max_per_pdf, max_tables_per_page, max_rows, max_cols, max_cells and prefer_cells for that
-kind only (null turns a cap off). max_per_pdf counts the batch's pages of a PDF, so a kind with a higher cap may
+kind only (null turns a cap off). A kind with the filter listed takes exactly the tables named in its option
+tables (inventory table ids <page id>_t<k>, e.g. kept by a person from contact sheets); every other check of a page
+still applies. max_per_pdf counts the batch's pages of a PDF, so a kind with a higher cap may
 take more pages of a PDF than the others, never fewer. Cells of a table: rows x columns, rows being the larger of
 the inventory grid's rows and its text lines (as for max_rows), columns the grid's; a table without an inventory
 grid has no known cell count and fails max_cells and prefer_cells.
@@ -114,7 +120,18 @@ from .r3_inventory import OUT, crop_order, page_id
 PAGES = DATA / "tables" / "r3" / "pages"
 DPI = 200
 SRC_KEYS = ("usage", "official", "notice", "notice_ar", "page_url", "source_url", "title", "issue", "date",
-            "source_name")
+            "source_name", "journal", "authors", "licence")
+TAG_FILES = {"journals": DATA / "doc7_journals" / "manifest.jsonl", "joradp": DATA / "doc5_joradp" / "manifest.json"}
+SOURCE_TAGS = {
+    "journals": {"usage": "attribution", "official": False,
+                 "source_name": "Arabic open-access journals, CC BY (via DOAJ)"},
+    "joradp": {"usage": "open", "official": False, "licence": "Algerian Ordinance 03-05 art. 11: laws, regulations "
+               "and decisions are not protected",
+               "source_name": "Official Journal of the Algerian Republic (joradp.dz)",
+               "notice": "Source: Official Journal of the Algerian Republic (joradp.dz). Pages were re-rendered and "
+                         "labelled for OCR training. This is not the official text, and the labels may contain "
+                         "errors."},
+}
 LTR_YEARS = {"year column on the left -> ltr"}
 LTR_SERIAL = {"serial column on the left -> ltr", "serial column (header م/No.) on the left -> ltr",
               "index column (numbers or codes going up) on the left -> ltr"}
@@ -122,14 +139,14 @@ DROP = ("tid", "pid", "source", "pdf", "page", "page_id", "group", "sample", "we
         "page_seconds", "in_batch1", "in_batch2", "rotation")
 DEFAULTS = {"max_per_pdf": 2, "max_tables_per_page": 3, "max_rows": 45, "max_cols": 14, "max_cells": None,
             "prefer_cells": None, "serial_ltr_sources": None, "exclude_batches": [], "skip_pages": [], "fallback": {},
-            "dedupe_batches": None, "near_share": 0.4, "sources": []}
+            "dedupe_batches": None, "near_share": 0.4, "sources": [], "tables": None}
 NOT_DEDUPE = ("_copy", "_boxes", "uitest", "phototest")
 MIN_TOKENS = 8
 MIN_LETTERS = 40
 NEAR_MIN_PAIRS = 20
 ARABIC = re.compile(r"[\u0621-\u064a\u0671-\u06d3\ufb50-\ufdff\ufe70-\ufefc]")
 LATIN = re.compile(r"[A-Za-z]")
-KIND_KEYS = ("max_per_pdf", "max_tables_per_page", "max_rows", "max_cols", "max_cells", "prefer_cells")
+KIND_KEYS = ("max_per_pdf", "max_tables_per_page", "max_rows", "max_cols", "max_cells", "prefer_cells", "tables")
 
 
 def hint(r: dict, serial_sources: list[str] | None = None) -> tuple[str, list[str], str | None]:
@@ -247,21 +264,50 @@ def manifest_tags() -> dict[str, dict]:
     return out
 
 
+def file_tags(source: str) -> dict[str, dict]:
+    """PDF stem -> source tags of a pool without pages.jsonl, from TAG_FILES and SOURCE_TAGS."""
+    base = SOURCE_TAGS.get(source, {})
+    path = TAG_FILES.get(source)
+    out: dict[str, dict] = {}
+    if path is None or not path.exists():
+        return out
+    if source == "joradp":
+        for stem, r in json.load(open(path))["issues"].items():
+            out[stem] = {**base, "source_url": r.get("url"), "issue": r.get("issue"), "date": r.get("year")}
+        return out
+    for r in read_jsonl(path):
+        if r.get("file"):
+            authors = ", ".join(r.get("authors") or [])
+            out[Path(r["file"]).stem] = {
+                **base, "journal": r.get("journal"), "authors": authors, "title": r.get("title"),
+                "date": r.get("year"), "licence": r.get("license"), "page_url": r.get("article_url"),
+                "source_url": r.get("pdf_url"),
+                "notice": f"Source: {authors}, \"{r.get('title')}\", {r.get('journal')} ({r.get('year')}), "
+                          f"{r.get('license')}. Pages were re-rendered and labelled for OCR training; the labels may "
+                          f"contain errors."}
+    return out
+
+
 class Pool:
     """Pages of the inventory with what is needed to write their rows, rendering GASTAT pages on demand."""
 
     def __init__(self, render_cfg: dict):
         self.render_cfg = render_cfg
-        self.mined = {s: load_pages(s) for s in SOURCES}
+        self.mined = {s: load_pages(s) if (SOURCES[s] / "pages.jsonl").exists() else {} for s in SOURCES}
         self.layout: dict[tuple, dict] = {}
         for s in SOURCES:
             for line in open(SOURCES[s] / "layout.jsonl"):
                 L = json.loads(line)
                 self.layout[(s, L["pdf"], L["page"])] = L
         self._tags: dict[str, dict] | None = None
+        self._file_tags: dict[str, dict] = {}
         self.problems: dict[str, str | None] = {}
 
-    def tags(self) -> dict[str, dict]:
+    def tags(self, source: str = "gastat") -> dict[str, dict]:
+        if source in TAG_FILES:
+            if source not in self._file_tags:
+                self._file_tags[source] = file_tags(source)
+            return self._file_tags[source]
         if self._tags is None:
             self._tags = manifest_tags()
         return self._tags
@@ -274,7 +320,7 @@ class Pool:
         if p:
             return SimpleNamespace(id=pid, source=src, pdf=p.pdf, page=p.page, rec=p.rec, text_chars=p.text_chars,
                                    image_path=p.image_path, rotation=L.get("rotation", 0), lw=L["w"], lh=L["h"])
-        tags = self.tags().get(Path(r["pdf"]).stem, {})
+        tags = self.tags(src).get(Path(r["pdf"]).stem, {})
         rec = {**{k: tags[k] for k in SRC_KEYS if tags.get(k) is not None}, "scan": L.get("text_chars", 0) == 0}
         return SimpleNamespace(id=pid, source=src, pdf=str(DATA / r["pdf"]), page=r["page"], rec=rec,
                                text_chars=L.get("text_chars", 0), image_path=PAGES / f"{pid}.png",
@@ -469,9 +515,13 @@ def pick(batch: str, cfg: dict) -> list[dict]:
         SOURCES.setdefault(s, DATA / "mining" / s)
     kinds = [list(k) for k in pc["kinds"]]
     for k in kinds:
-        if k[3] not in FILTERS:
-            raise SystemExit(f"unknown filter {k[3]!r} (known: {', '.join(FILTERS)})")
+        if k[3] not in FILTERS and k[3] != "listed":
+            raise SystemExit(f"unknown filter {k[3]!r} (known: {', '.join(FILTERS)}, listed)")
     kcs = [kind_cfg(k, pc) for k in kinds]
+    for k, kc in zip(kinds, kcs):
+        if k[3] == "listed" and not kc["tables"]:
+            raise SystemExit(f"kind {k[0]}: the filter listed needs the option tables")
+        kc["tables"] = set(kc["tables"] or ())
     ser = pc["serial_ltr_sources"]
     inv = inventory()
     excluded = earlier_pages(batch, pc["exclude_batches"])
@@ -508,7 +558,8 @@ def pick(batch: str, cfg: dict) -> list[dict]:
         for pid, rows in inv.items():
             if rows[0]["source"] != source or static[pid] or len(rows) > kc["max_tables_per_page"]:
                 continue
-            ks = [r["k"] for r in rows if FILTERS[filt](r, hint(r, ser)) and own_ok(r, kc)]
+            ks = [r["k"] for r in rows if (r["tid"] in kc["tables"] if filt == "listed" else
+                                           FILTERS[filt](r, hint(r, ser))) and own_ok(r, kc)]
             if ks:
                 (cands if preferred(rows, ks, kc) else later).append((pid, rows[0]["pdf"], ks))
         rng = random.Random(f"{pc['seed']}:{name}")
