@@ -58,7 +58,9 @@ folder from the databases; with no change in them every file is the same but the
                          back, empty when delivered); its image is the page in draft/pages. draft/r3_draft.jsonl and
                          reviews/ stay one row per table. The manifest then also counts per batch the pages, the
                          pages delivered, the tables in them (machine-confirmed apart) and the pages held back by
-                         first reason.
+                         first reason, the pages the page text check (r3_textcheck.py) checked, corrected and held
+                         back by its reasons (a page it holds also has that reason in its draft row), and the captions
+                         the export dropped.
   augmented/             written by r3_augment, not by this step: kept as it is across the rebuild (moved into the
                          new folder before the swap) and counted in the manifest apart from final
   manifest.json, MANIFEST.md     per batch: tables, with a machine label, checked by a person, edited but not saved,
@@ -287,6 +289,13 @@ def manifest_md(m: dict) -> str:
         for b, c in (m["final"].get("per_batch") or {}).items():
             out.append(f"| {b} | {c.get('pages', 0)} | {c.get('pages delivered', 0)} | {c.get('tables delivered', 0)} "
                        f"| {c.get('machine tables delivered', 0)} |")
+        tc, held = m["final"].get("page_text_check") or {}, m["final"].get("page_text_check_held") or {}
+        out += ["", f"Page text check against the PDF text layer (Gemini-only page text, r3_textcheck): pages checked "
+                f"{tc.get('pages checked', 0)}, corrected {tc.get('pages corrected', 0)} "
+                f"({tc.get('words and numbers corrected', 0)} words and numbers), held back by it "
+                f"{tc.get('pages held by it', 0)}" + (": " + ", ".join(f"{k} {v}" for k, v in held.items()) if held
+                                                      else "") + ". Captions dropped as the line printed above the "
+                f"table: {m['final'].get('captions_dropped', 0)}."]
     out += ["", f"Final: {m['final']['exported']} rows (train {m['final']['by_split'].get('train', 0)}, eval "
             f"{m['final']['by_split'].get('eval', 0)}); checker exit code {m['final']['check_exit']} "
             "(0 = every row passes). " + ("Pages held back (first reason):" if m.get("rows") == "page" else

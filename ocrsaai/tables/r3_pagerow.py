@@ -14,7 +14,22 @@ A page row:
   label_method of each table, "page_text": "model+person" when a person saved the page text in the review page, else
   "model"}), page_text_by (the id of that person, or "model"), and machine_checks when label_method is
   model+machine_check (what confirmed each machine-confirmed table, prefixed "table <n>: ", and "page text: ..." for
-  a Gemini page text no person saved).
+  a Gemini page text no person saved, ending with the result of the PDF text layer check), label_detail (T, 10 Dec:
+  {"page_text": "person" or "model", "page_text_pdf_check": the result of the PDF text layer check in words, or "not
+  run (saved by a person)", "tables_machine_confirmed": n, "tables_person_checked": n}), page_text_check (the record
+  of r3_textcheck when it ran: layer, direction, items, found, corrected, not_settled), and caption_dropped in each
+  table_details entry.
+
+Duplicate title (T, 10 Dec): when a table's caption has the same words as the text line printed directly above the
+table in the page text (caption_above: the project's normalisation of textnorm with diacritics dropped, a leading #
+left out; or as the two or three lines directly above taken in some order, a title printed in Arabic and English on
+two lines), the caption is left out of that table's HTML and the line stays. The table's other fields are worked
+out from the grid without the caption.
+
+Page text check (r3_textcheck.py, r3_export.page_text_check, T's decision of 10 Dec): a page whose text outside the
+tables is Gemini's only is compared with the PDF text layer before it is joined (digit system of each number, hamza
+forms of each word); what the layer settles is corrected in the exported text (the stored draft is not changed),
+what it cannot settle holds the page back with a reason starting "page text check: ".
 
 text: r3_pagetext.join of the page text (the text a person saved, r3_pagetext.saved_text, else the latest good Gemini
 draft of the batch's pagetext.prompt_version) with the table labels: a person's saved grid, or for a
@@ -34,6 +49,7 @@ A page goes out only when all of these hold, else it is held back with every rea
     text and figure boxes refer to the page as it is, so the page is not turned);
   - on the eval side, page text no person saved needs machine_eval (T, 10 Dec: Gemini's page text is trusted, eval
     included; T reviews at most 30 pages);
+  - a Gemini-only page text passes the PDF text layer check (above), when r3_export.page_text_check is on;
   - the labeller and the second checker are not the same person.
 labeller: the first person among the tables in text order, else the person who saved the page text, else "machine".
 checked_by: the first second checker among the tables, or null. label_method: model+person only when every table
@@ -51,13 +67,15 @@ figure-only token.
 Phone-photo and augmented page rows are task T25: --photos other than none stops the page export.
 
 export_pages writes into --out: r3_tables.jsonl (the page rows), images/R3_<page>.png, hashes.jsonl (id, sha256,
-dHash of each image), figure_text.jsonl and export_report.md (pages and tables delivered, who checked them, pages held
-back by reason and their ids). build_page gives one page's row and reasons without writing anything; r3_collect uses
+dHash of each image), figure_text.jsonl and export_report.md (pages and tables delivered, who checked them, captions
+dropped, pages the page text check checked, corrected and held back, pages held back by reason and their ids, and
+every line the check corrected as before → after). build_page gives one page's row and reasons without writing anything; r3_collect uses
 it for its draft rows.
 """
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import re
 import shutil
@@ -71,11 +89,15 @@ import cv2
 from . import r3_export as ex
 from . import r3_format, r3_pagetext as pt
 from .common import local
+from ocrsaai.textnorm import normalize
+
 from .pdftext import NUM, digits_key
 
 FIGURE_TAG = re.compile(r'<img src="images/bbox_(\d+)_(\d+)_(\d+)_(\d+)\.jpg" />')
 TABLE_HTML = re.compile(r"<table\b.*?</table>", re.S)
 LATIN_WORD = re.compile(r"[A-Za-z]{3,}")
+WORD = re.compile(r"\w+")
+PAGE_CHECK = "page text check: "
 PAGE_TEXT = "page text: Gemini draft (prompt {p}), no person; format checks passed (every mark once, no table, " \
             "figure tags, no loop)"
 
@@ -118,7 +140,8 @@ def draft_failure(db: sqlite3.Connection, page: str, prompt: str) -> str | None:
 def build_page(db: sqlite3.Connection, prow: sqlite3.Row, people: dict, bset: dict, allow_unchecked: bool = False
                ) -> dict:
     """{"page", "row" (None when the text cannot be written), "reasons" (empty when the page goes out), "group",
-    "split", "machine_tables", "person_tables"}. Reads only; the split registry is not added to."""
+    "split", "machine_tables", "person_tables", "text_check" (r3_textcheck's record, None when it did not run),
+    "captions_dropped"}. Reads only (the batch database and the page's PDF); the split registry is not added to."""
     from .r3_review import shown_grid
     pid = prow["id"]
     rec = json.loads(prow["rec"])
@@ -126,7 +149,7 @@ def build_page(db: sqlite3.Connection, prow: sqlite3.Row, people: dict, bset: di
     group, group_name = ex.group_of(rec)
     split = ex.split_of(group, record=False)
     out = {"page": pid, "row": None, "reasons": [], "group": group, "split": split, "machine_tables": 0,
-           "person_tables": 0}
+           "person_tables": 0, "text_check": None, "captions_dropped": 0}
     reasons = out["reasons"]
     shim = SimpleNamespace(c=db)
     prompt = bset["pagetext_prompt"]
@@ -158,6 +181,13 @@ def build_page(db: sqlite3.Connection, prow: sqlite3.Row, people: dict, bset: di
     if d is None or not labelled:
         return out
     md = saved["markdown"] if saved else d["markdown"]
+    text_check = None
+    if not saved and bset.get("page_text_check"):
+        from . import r3_textcheck
+        tc = r3_textcheck.run(rec, prow, md, d["marks"], {**r3_textcheck.DEFAULTS, **bset})
+        md, text_check = tc["markdown"], tc["record"]
+        reasons += tc["reasons"]
+    out["text_check"] = text_check
     names = table_names(md)
     order = [d["marks"][n]["table"] for n in names if n in d["marks"]]
     by_id = {t["id"]: t for t in labelled}
@@ -170,6 +200,14 @@ def build_page(db: sqlite3.Connection, prow: sqlite3.Row, people: dict, bset: di
     if any(not (grids.get(tid) or {}).get("cells") for tid in order):
         reasons.append("a table has no label to write")
         return out
+    dropped = set()
+    for n in names:
+        tid = d["marks"][n]["table"]
+        cap = (grids.get(tid) or {}).get("caption")
+        if cap and caption_above(md, n, str(cap)):
+            grids[tid] = {k: v for k, v in grids[tid].items() if k != "caption"}
+            dropped.add(tid)
+    out["captions_dropped"] = len(dropped)
     text = pt.join(md, d["marks"], {n: grids[d["marks"][n]["table"]] for n in names if n in d["marks"]})
     text_person = saved is not None
     if split == "eval" and not text_person and not bset["machine_eval"] and not allow_unchecked:
@@ -194,6 +232,7 @@ def build_page(db: sqlite3.Connection, prow: sqlite3.Row, people: dict, bset: di
                         "has_spans": meta["has_spans"], "header_rows": meta["header_rows"],
                         "mirror_layout": bool(grids[tid].get("mirror")),
                         "styled": [str(x) for x in grids[tid].get("styled") or [] if isinstance(x, str)],
+                        "caption_dropped": tid in dropped,
                         "label_method": method if ap["reason"] is None else "model",
                         "labeller": ap["labeller"] if ap["reason"] is None else None,
                         "checked_by": ap["checked_by"] if ap["reason"] is None else None})
@@ -201,7 +240,7 @@ def build_page(db: sqlite3.Connection, prow: sqlite3.Row, people: dict, bset: di
         cells += label["cells"] + ([{"text": label["caption"]}] if label.get("caption") else [])
     saver = people[str(saved["by"])] if text_person else None
     if not text_person:
-        checks.append(PAGE_TEXT.format(p=prompt))
+        checks.append(PAGE_TEXT.format(p=prompt) + "; " + check_note(text_check))
     labeller = persons[0] if persons else saver or ex.MACHINE_LABELLER
     checked_by = checkers[0] if checkers else None
     if checked_by is not None and checked_by == labeller:
@@ -220,7 +259,14 @@ def build_page(db: sqlite3.Connection, prow: sqlite3.Row, people: dict, bset: di
         "capture": "scan" if rec.get("scan") else "digital", "doc_type": "table_page",
         "tables": entries, "source_doc_type": ex.DOC_TYPE.get(rec["source"], "unknown"), "table_details": details,
         "label_parts": {"tables": parts, "page_text": "model+person" if text_person else "model"},
-        "page_text_by": saver or "model"})
+        "page_text_by": saver or "model",
+        "label_detail": {"page_text": "person" if text_person else "model",
+                         "page_text_pdf_check": "not run (saved by a person)" if text_person else
+                         check_note(text_check),
+                         "tables_machine_confirmed": out["machine_tables"],
+                         "tables_person_checked": out["person_tables"]}})
+    if text_check is not None:
+        row["page_text_check"] = text_check
     if not all_person:
         row["machine_checks"] = checks
     out["row"] = row
@@ -256,8 +302,63 @@ def figure_text(rec: dict, prow: sqlite3.Row, text: str) -> dict:
     return {"layer": "ok", "figures": figs}
 
 
+def heading_words(s: str) -> list[str]:
+    """The words of a line or caption after the project's text normalisation (textnorm: presentation forms, tatweel,
+    invisible marks; diacritics dropped too), a leading Markdown # left out."""
+    return WORD.findall(normalize(re.sub(r"^\s*#+\s*", "", s), {"keep_tashkeel": False}))
+
+
+def caption_above(markdown: str, name: str, caption: str) -> bool:
+    """True when the caption has the same words as the text line printed directly above the table's mark, or as
+    the two or three text lines directly above it taken in some order (a title printed on two lines, Arabic and
+    English); a mark or figure line in between stops the search."""
+    lines = markdown.splitlines()
+    at = next((i for i, ln in enumerate(lines) if ln.strip() == f"[[{name}]]"), None)
+    if at is None:
+        return False
+    above = []
+    for ln in reversed(lines[:at]):
+        s = ln.strip()
+        if not s:
+            continue
+        if pt.MARK.fullmatch(s) or s.startswith("<img") or len(above) == 3:
+            break
+        above.insert(0, s)
+    want = heading_words(caption)
+    if not want or not above:
+        return False
+    for k in range(1, len(above) + 1):
+        for order in itertools.permutations(above[-k:]):
+            if [w for x in order for w in heading_words(x)] == want:
+                return True
+    return False
+
+
+def check_note(rec: dict | None) -> str:
+    if rec is None:
+        return "PDF text layer check off"
+    if not rec["items"]:
+        return "PDF text layer check: nothing to compare"
+    if rec["layer"] != "ok":
+        return f"PDF text layer check: layer not usable ({rec['layer']})"
+    n = sum(len(c["what"]) for c in rec["corrected"])
+    return (f"PDF text layer check: {rec['found']} of {rec['items']} numbers and hamza words found, "
+            + (f"{n} corrected from the layer" if n else "no correction")
+            + (f", {rec['not_settled']} differences the layer cannot settle (kept as written)" if rec["not_settled"] else ""))
+
+
+def check_kind(reason: str) -> str:
+    """A page text check reason without its examples, for counting."""
+    r = reason[len(PAGE_CHECK):]
+    if r.startswith("only "):
+        return "too few numbers and hamza words found in the PDF text layer"
+    return r if r.startswith("the PDF text layer") else r.split(":")[0]
+
+
 def first_reason(reasons: list[str]) -> str:
     r = reasons[0]
+    if r.startswith(PAGE_CHECK):
+        return PAGE_CHECK + check_kind(r)
     return "a table: " + r.split(": ", 1)[1] if r.startswith("table ") and ": " in r else r
 
 
@@ -273,6 +374,7 @@ def export_pages(a, db_paths: dict[str, Path] | None = None) -> dict:
     rows, hashes, figs = [], [], []
     held, held_ids = Counter(), {}
     per: dict[str, Counter] = {}
+    tc, tc_held, fixes = Counter(), Counter(), []
     for batch in dict.fromkeys(a.batches):
         path = (db_paths or {}).get(batch) or ex.DATA / "tables" / batch / "tables.db"
         if not path.exists():
@@ -285,6 +387,16 @@ def export_pages(a, db_paths: dict[str, Path] | None = None) -> dict:
         for prow in db.execute("SELECT * FROM pages ORDER BY id").fetchall():
             n["pages"] += 1
             res = build_page(db, prow, people, bset, a.dry_run_allow_unchecked)
+            rec_tc = res.get("text_check")
+            if rec_tc is not None:
+                tc["pages checked"] += 1
+                tc["pages corrected"] += bool(rec_tc["corrected"])
+                tc["words and numbers corrected"] += sum(len(c["what"]) for c in rec_tc["corrected"])
+                fixes += [{"page": prow["id"], **c} for c in rec_tc["corrected"]]
+                for r in res["reasons"]:
+                    if r.startswith(PAGE_CHECK):
+                        tc_held[check_kind(r)] += 1
+                tc["pages held by it"] += any(r.startswith(PAGE_CHECK) for r in res["reasons"])
             if res["reasons"]:
                 why = first_reason(res["reasons"])
                 held[why] += 1
@@ -294,6 +406,7 @@ def export_pages(a, db_paths: dict[str, Path] | None = None) -> dict:
             row = res["row"]
             n["pages delivered"] += 1
             n["tables delivered"] += len(row["tables"])
+            n["captions dropped"] += res.get("captions_dropped", 0)
             n["machine tables delivered"] += res["machine_tables"]
             n["person tables delivered"] += res["person_tables"]
             n["pages " + row["label_method"]] += 1
@@ -338,6 +451,11 @@ def export_pages(a, db_paths: dict[str, Path] | None = None) -> dict:
             f"{total['machine tables delivered']}",
             f"Page rows by label_method: model+person {total['pages model+person']}, {ex.MACHINE_METHOD} "
             f"{total['pages ' + ex.MACHINE_METHOD]}",
+            f"Captions dropped as the same text as the line printed above the table: {total['captions dropped']}",
+            f"Page text check against the PDF text layer (Gemini-only page text): pages checked {tc['pages checked']}, "
+            f"corrected {tc['pages corrected']} ({tc['words and numbers corrected']} words and numbers), held back by "
+            f"it {tc['pages held by it']}" + (" (" + ", ".join(f"{k}: {v}" for k, v in tc_held.most_common()) + ")"
+                                              if tc_held else ""),
             f"Pages held back: {sum(held.values())}", "", "| Held back because (first reason) | Pages |", "|---|---|"]
     rep += [f"| {k} | {v} |" for k, v in held.most_common()]
     rep += ["", "| Batch | Pages | Delivered | Tables delivered | of them machine-confirmed |", "|---|---|---|---|---|"]
@@ -346,10 +464,15 @@ def export_pages(a, db_paths: dict[str, Path] | None = None) -> dict:
     rep += ["", f"People file: {a.people}", f"Split registry: {ex.SPLITS}", ""]
     for k, ids in held_ids.items():
         rep += [f"## {k}", ""] + [f"- {i}" for i in ids] + [""]
+    if fixes:
+        rep += ["## Page text corrected from the PDF text layer", ""]
+        rep += [f"- {f['page']} line {f['line'] + 1}: {f['before']} → {f['after']} ({'; '.join(f['what'])})"
+                for f in fixes] + [""]
     (out / "export_report.md").write_text("\n".join(rep) + "\n")
     print("\n".join(rep[:rep.index(f"People file: {a.people}") + 2]))
     return {"seen": {b: c["pages"] for b, c in per.items()}, "exported": len(rows), "by_split": dict(by_split),
             "left": dict(held), "photo_rows": 0, "machine": dict(Counter(r["split"] for r in rows
                                                                          if r["label_method"] == ex.MACHINE_METHOD)),
-            "rows": "page", "tables_exported": total["tables delivered"],
+            "rows": "page", "tables_exported": total["tables delivered"], "page_text_check": dict(tc),
+            "page_text_check_held": dict(tc_held), "captions_dropped": total["captions dropped"],
             "per_batch": {b: dict(c) for b, c in per.items()}}

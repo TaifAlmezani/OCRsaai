@@ -226,6 +226,7 @@ def batch_settings(batch: str) -> dict:
     from .common import load_cfg
     cfg = load_cfg(batch, save=False)
     return {"machine_confirmed": False, "machine_eval": True, "person_eval_one_check": False, "rows": "table",
+            "page_text_check": True, "page_text_min_found": 0.5, "page_text_unsettled": "hold",
             **(cfg.get("r3_export") or {}),
             "pagetext_prompt": (cfg.get("pagetext") or {}).get("prompt_version") or "p1"}
 
