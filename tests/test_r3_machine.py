@@ -659,3 +659,21 @@ def test_decide_delivers_the_grid_the_rule_confirmed(tmp_path):
     assert decide.repaired_structure(db, db.table("a"), g, False)["local_readings"] is False
     db.put("a", "structure", True, {"grid": gem, "support": ["pdfgrid", "gemini"], "flags": []})
     assert decide.confirmed_grid(db, db.table("a")) is None
+
+
+def test_totals_do_not_block_when_every_number_is_the_pdf_number(tmp_path):
+    db = blockers_db(tmp_path)
+    g = grid.from_cells(table())
+    t = db.table("a")
+    flags = [{"kind": "total", "r": 3}]
+    assert decide.machine_blockers(db, t, g, flags) == ["1 totals that do not add up"]
+    printed = json.loads(json.dumps(g))
+    for c in printed["cells"]:
+        if decide.NUMERIC.match(c.get("text") or "") and any(ch.isdigit() for ch in c["text"]):
+            c["pdf_row"] = {"verdict": "match"}
+    assert decide.numbers_as_printed(printed)
+    assert decide.machine_blockers(db, t, printed, flags) == []
+    one = json.loads(json.dumps(printed))
+    nums = [c for c in one["cells"] if c.get("pdf_row")]
+    nums[0]["pdf_row"] = {"verdict": "unmatched"}
+    assert decide.machine_blockers(db, t, one, flags) == ["1 totals that do not add up"]
