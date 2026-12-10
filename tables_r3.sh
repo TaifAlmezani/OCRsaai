@@ -72,8 +72,8 @@ case "$STEP" in
   confirm)   "${UVT[@]}" python -m ocrsaai.tables.r3_confirm "$B" "$@" ;;
   repair)    "${UVT[@]}" python -m ocrsaai.tables.r3_repair "$B" "$@" ;;
   reread)    "${UVT[@]}" python -m ocrsaai.tables.r3_reread "$B" "$@" ;;
-  queue)     if [ "$B" = all ]; then "${UV[@]}" --with fastapi python -m ocrsaai.tables.r3_queue "$@"
-             else "${UV[@]}" --with fastapi python -m ocrsaai.tables.r3_queue --batches "$B" "$@"; fi ;;
+  queue)     if [ "$B" = all ]; then "${UVT[@]}" --with fastapi python -m ocrsaai.tables.r3_queue "$@"
+             else "${UVT[@]}" --with fastapi python -m ocrsaai.tables.r3_queue --batches "$B" "$@"; fi ;;
   label_free)
     log "crops";            "$0" "$B" crops
     log "pdf grids";        "$0" "$B" pdfgrid

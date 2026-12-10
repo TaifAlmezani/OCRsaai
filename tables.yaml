@@ -157,8 +157,8 @@ review:
   sample_pages: 20
   sample_seed: 1
   budget_pages: 30                # T's pages across all R3 data, a hard cap (r3_queue.py)
-  reserved: {r3c1: 4, photos: 3, pagetext: 2}   # slots kept for data not labelled yet
-  ports: {r3p1: 7871, r3b1: 7872, r3s1: 7873}   # review page of each batch, for the links of T's list
+  reserved: {}                    # slots kept for data not labelled yet, such as {r3c1: 4, photos: 3}
+  ports: {r3p1: 7881, r3b1: 7882, r3s1: 7883, r3c1: 7884, r3s2: 7885, r3s3: 7886}   # review page of each batch, for the links of T's list
 
 judge:
   model: google/gemini-3.1-pro-preview
