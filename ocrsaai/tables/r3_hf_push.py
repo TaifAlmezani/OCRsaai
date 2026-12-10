@@ -2,13 +2,16 @@
 images) and, with --push, uploads it to a PRIVATE dataset repo. Every upload needs T's yes (AGENTS.md).
 
   ./tables_r3.sh all hf --repo OCRData/tables_r3 [--dir <export folder>] [--push]
-  python -m ocrsaai.tables.r3_hf_push --repo <org/name> [--dir <export folder>] [--out <folder>] [--push]
+  python -m ocrsaai.tables.r3_hf_push --repo <org/name> [--dir <export folder>] [--out <folder>] [--one-split]
+      [--push]
 
 --dir defaults to DATA_ROOT/tables/r3/collected/final; --out (the folder that is uploaded) to <dir>/../hf_<repo
 name>, rebuilt on every run. Without --push nothing leaves the machine: the parquet files and the card are written
 and the row counts and the size are printed, which is what the ask to T names.
 
-One config, two splits (train, eval) as the rows carry them, in parquet shards of at most 100 rows. Columns: id,
+One config, two splits (train, eval) as the rows carry them, in parquet shards of at most 100 rows. With
+--one-split (T, 10 December 2026: "all of it is used for training") every row goes into train; the split the
+request's rule gave the row (seed 20261206, by group) stays in meta as request_split. Columns: id,
 image (the image of the row: a full page, or a table crop or phone photo in a table-row export), text (the label:
 Markdown with each table as HTML), language, source_name (the first word of source), source, licence, split,
 capture, doc_type, source_doc_type, label_method, labeller, checked_by, page_text_by, group, group_name, and meta:
@@ -47,6 +50,10 @@ def record(r: dict, root: Path) -> dict:
     out["image"] = {"bytes": (root / r["image"]).read_bytes(), "path": None}
     out["meta"] = json.dumps({k: v for k, v in r.items() if k not in COLUMNS and k != "image"}, ensure_ascii=False)
     return out
+
+
+def one_split(r: dict) -> dict:
+    return {**r, "request_split": r.get("split"), "split": "train"}
 
 
 def table(c: Counter) -> str:
@@ -92,8 +99,9 @@ checked it.
 Gemini 3.1 Pro wrote a draft of each table and of the page text. `model+person`: a person checked the row in the
 review page. `model+machine_check`: no person looked at the row; the table was confirmed by free checks against the
 source PDF (numbers row by row, ruling lines, words inside each cell, column order, a second model reading the
-table), named per table in `meta.machine_checks`. Rows whose checks did not pass are not in this dataset. The split
-is by document group (seed 20261206), so no document is on both sides.
+table), named per table in `meta.machine_checks`. `model`: no person looked at the row and the
+checks did not confirm it. The request's split by document group (seed 20261206) is in the `split` column, or in
+`meta.request_split` when every row is in train.
 
 ## Licence per source
 
@@ -108,6 +116,7 @@ def main() -> None:
     ap.add_argument("--repo", required=True)
     ap.add_argument("--dir", default=str(r3_export.R3 / "collected" / "final"))
     ap.add_argument("--out", default=None)
+    ap.add_argument("--one-split", action="store_true", help="every row into train; the row's split stays in meta")
     ap.add_argument("--push", action="store_true")
     a = ap.parse_args()
     import datasets as hfd
@@ -116,6 +125,8 @@ def main() -> None:
     rows = [json.loads(line) for line in open(root / "r3_tables.jsonl", encoding="utf-8") if line.strip()]
     if not rows:
         raise SystemExit(f"no rows in {root / 'r3_tables.jsonl'}")
+    if a.one_split:
+        rows = [one_split(r) for r in rows]
     if out.exists():
         shutil.rmtree(out)
     (out / "data").mkdir(parents=True)
