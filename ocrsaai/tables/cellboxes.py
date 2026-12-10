@@ -42,6 +42,10 @@ Crops turned upright (tables.rotation) and rotated pages use no PDF evidence (po
 table model. Boxes the table model gave the grid (box_source "tsr") are replaced as well: SLANeXt (tsr.py) returns
 boxes stretched on the short side of the crop to the length of the long side (tsr_upright undoes that for its use
 as evidence) and loose even then.
+match_text (default off; only the page check, pagecheck.py, sets it): a word cluster that no number token ties to a
+column, whose words are all words of the cell texts of exactly one column, is tied to that column. Without it a tie in
+the dealing costs can give a column's words to its neighbour (batch 1, GASTAT 890fc9c2687f page 191: the words of the
+"sex" column went to the name column next to it, whose names are centred over two rows and so not in the plain rows).
 Dealing costs (row_content, col_content, skips): leaving a line out costs 0.3 outside the ruled part of the table
 (between its first and last long rule, a rule being at least 0.4 of the text width once collinear pieces are
 joined), 1 between rows and 1.5 inside the ruled part; taking a line outside it costs 1.5; a long rule between two
@@ -57,6 +61,8 @@ from __future__ import annotations
 
 import json
 import statistics
+
+from ocrsaai.textnorm import _presentation_to_base
 
 from . import grid, pdfnumbers
 from .pdftext import open_page
@@ -321,7 +327,32 @@ def clusters_of(words: list[dict], gap: float, rules: list[float] = ()) -> list[
     return out
 
 
-def col_content(g: dict, dealt: list, anchors: dict, rtl: bool, rules: list[float]) -> list:
+def word_key(s: str) -> str:
+    """A word or cell text with presentation forms as base letters, tatweel and spaces removed."""
+    return _presentation_to_base(s or "").replace("ـ", "").replace(" ", "")
+
+
+def text_owners(g: dict, plain: list[int], split: list[dict], owner: list[set], rtl: bool) -> None:
+    """match_text of fill: a cluster with no owner whose words all have letters and each equal (in either order of
+    letters, as PDF text layers store Arabic visually) a word of the single cells of exactly one physical column in
+    the plain rows belongs to that column."""
+    by_col: dict[int, set] = {}
+    for c in g["cells"]:
+        if c.get("cs", 1) == 1 and c["r"] in plain:
+            by_col.setdefault(physical(c, g["n_cols"], rtl), set()).update(
+                word_key(x) for x in (c.get("text") or "").split())
+    for j, k in enumerate(split):
+        if owner[j]:
+            continue
+        keys = [word_key(w["text"]) for w in k["words"]]
+        if not keys or not all(any(ch.isalpha() for ch in x) for x in keys):
+            continue
+        cols = [a for a, ws in by_col.items() if all(x in ws or x[::-1] in ws for x in keys)]
+        if len(cols) == 1:
+            owner[j] = {cols[0]}
+
+
+def col_content(g: dict, dealt: list, anchors: dict, rtl: bool, rules: list[float], match_text: bool = False) -> list:
     """Per physical column: (left, right) of its PDF words or None."""
     N = g["n_cols"]
     spanned, filled = set(), {}
@@ -366,6 +397,8 @@ def col_content(g: dict, dealt: list, anchors: dict, rtl: bool, rules: list[floa
             if j is not None:
                 owner[j].add(a)
     owner = [s if len(s) <= 1 else set() for s in owner]
+    if match_text:
+        text_owners(g, plain, split, owner, rtl)
     e = [0] * N
     for c in g["cells"]:
         if c.get("cs", 1) == 1 and c["r"] in plain and (c.get("text") or "").strip():
@@ -570,7 +603,7 @@ def anchors_of(g: dict, ev: dict | None, table_box, scale: float) -> dict:
 
 
 def fill(g: dict, crop_wh, ev: dict | None = None, tsr: dict | None = None, table_box=(0, 0),
-         scale: float = 1.0, anchors: dict | None = None) -> dict:
+         scale: float = 1.0, anchors: dict | None = None, match_text: bool = False) -> dict:
     """Gives every cell of grid g without an exact box an approximate one (box, box_how, box_words); returns
     counts. A grid whose boxes do not agree with it (box_agrees False) or come from the table model (box_source
     "tsr", stretched and loose, see tsr_upright) loses those boxes first."""
@@ -594,7 +627,7 @@ def fill(g: dict, crop_wh, ev: dict | None = None, tsr: dict | None = None, tabl
     long_v = [x for x, y0, y1 in (ev or {}).get("v_rules", []) if y1 - y0 >= 0.4 * height]
     rc, dealt = (row_content(g, words, anchors, sorted(set(long_h))) if words else
                  ([None] * g["n_rows"], [[] for _ in range(g["n_rows"])]))
-    cc = col_content(g, dealt, anchors, rtl, sorted(set(long_v))) if words else [None] * g["n_cols"]
+    cc = col_content(g, dealt, anchors, rtl, sorted(set(long_v)), match_text) if words else [None] * g["n_cols"]
     used = [w for ls in dealt for L in ls for w in L["words"]]
     xs = [(w["x0"], w["x1"]) for w in used]
     ys = [(w["top"], w["bottom"]) for w in used]

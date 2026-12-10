@@ -45,6 +45,11 @@ folder from the databases; with no change in them every file is the same but the
   reviews/replaced.jsonl rows of an earlier reviews.jsonl that this run no longer has as they were (a table saved again,
                          or gone from its database), kept from run to run, so a saved version is never lost by a rerun
   reviews/db/<batch>.tables.db   the backup copies
+  Machine-confirmed tables (status machine_confirmed, structure rule r3v2): in draft/ with label_method
+                         r3_export.MACHINE_METHOD, labeller r3_export.MACHINE_LABELLER, machine_confirmed true and
+                         machine_checks; they reach final/ only when the batch's r3_export.machine_confirmed allows
+                         it, and are counted apart from the person-checked tables everywhere (manifest: machine-
+                         confirmed, machine-confirmed in final; the audit result of r3_queue.audit_result).
   manifest.json, MANIFEST.md     per batch: tables, with a machine label, checked by a person, edited but not saved,
                          delivered in final, left out of final by reason, spend (sum of results.usd, by result
                          source); over all draft rows: counts by source, direction, split and checked; the licence of
@@ -171,8 +176,13 @@ def collect_batch(batch: str, copy: Path, out: Path, people: dict) -> dict:
         split = r3_export.split_of(group, record=False)
         labeller = people[str(final["by"])] if checked else None
         checker = people.get(str(final.get("checked_by"))) if checked and final.get("checked_by") else None
-        row = r3_export.row_of(t, rec, grid, group, group_name, split, labeller, checker,
-                               "model+person" if checked else "model")
+        mc = t["status"] == "machine_confirmed"
+        row = r3_export.row_of(t, rec, grid, group, group_name, split,
+                               r3_export.MACHINE_LABELLER if mc else labeller, checker,
+                               "model+person" if checked else r3_export.MACHINE_METHOD if mc else "model")
+        if mc:
+            n["machine-confirmed"] += 1
+            row.update({"machine_confirmed": True, "machine_checks": r3_export.machine_checks(decided)})
         flags = norm_flags(t["flags"])
         cells = (machine or grid)["cells"]
         row.update({"batch": batch, "checked": checked, "review_status": t["status"], "cells": len(cells),
@@ -228,17 +238,24 @@ def manifest_md(m: dict) -> str:
            f"{m['people_file']}.", "",
            "Nothing in this folder was uploaded. `draft/` holds machine labels that no person has checked unless the "
            "row says `checked: true`; only `final/` is a delivery.", "",
-           "| Batch | Tables | Machine label | Checked by a person | Edited, not saved | In final | Spend $ |",
-           "|---|---:|---:|---:|---:|---:|---:|"]
+           "| Batch | Tables | Machine label | Checked by a person | Machine-confirmed (no person) | Edited, not saved "
+           "| In final | of them machine-confirmed | Spend $ |",
+           "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for b, s in m["per_batch"].items():
         c = s["counts"]
         out.append(f"| {b} | {c.get('tables', 0)} | {c.get('with a machine label', 0)} | "
-                   f"{c.get('checked by a person', 0)} | {c.get('edited, not saved by a person', 0)} | "
-                   f"{s['in_final']} | {sum(s['spend'].values()):.2f} |")
+                   f"{c.get('checked by a person', 0)} | {c.get('machine-confirmed', 0)} | "
+                   f"{c.get('edited, not saved by a person', 0)} | {s['in_final']} | {s.get('machine_in_final', 0)} | "
+                   f"{sum(s['spend'].values()):.2f} |")
     out += ["", f"Final: {m['final']['exported']} rows (train {m['final']['by_split'].get('train', 0)}, eval "
             f"{m['final']['by_split'].get('eval', 0)}); checker exit code {m['final']['check_exit']} "
             "(0 = every row passes). Left out of final:", ""]
     out += [f"- {k}: {v}" for k, v in m["final"]["left"].items()] or ["- none"]
+    a = m.get("audit") or {}
+    if a.get("audit_tables"):
+        out += ["", f"Audit of machine-confirmed tables: {a['audit_tables']} queued, {a['saved']} saved by a person: "
+                f"{a['unchanged']} unchanged, {a['changed']} changed"
+                + (f" (at most {a['changed_upper_95']:.0%} changed, 95% upper bound)" if a["saved"] else "") + "."]
     out += ["", f"Reviews kept: {m['reviews']} saved tables in `reviews/reviews.jsonl`, {m['replaced']} earlier "
             "versions in `reviews/replaced.jsonl`.", "", "## Draft rows", ""]
     for k in ("source", "direction", "split", "checked"):
@@ -251,6 +268,7 @@ def manifest_md(m: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> dict:
+    from . import r3_queue
     st = settings()
     ap = argparse.ArgumentParser()
     ap.add_argument("--batches", nargs="+", default=None)
@@ -298,8 +316,11 @@ def main(argv: list[str] | None = None) -> dict:
         m = {"built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "commit": commit(),
              "batches": batches, "people_file": str(people_file), "out": str(out),
              "per_batch": {b: {"counts": per[b]["counts"], "spend": per[b]["spend"],
-                               "in_final": sum(1 for r in per[b]["drafts"] if r["id"] in exported)}
+                               "in_final": sum(1 for r in per[b]["drafts"] if r["id"] in exported),
+                               "machine_in_final": sum(1 for r in per[b]["drafts"] if r["id"] in exported
+                                                       and r.get("machine_confirmed"))}
                            for b in batches},
+             "audit": r3_queue.audit_result([t for b in batches for t in r3_queue.load(b, copies[b], people)]),
              "final": {**fin, "check_exit": chk.returncode},
              "reviews": len(reviews), "replaced": len(old_versions),
              "draft": {"source": dict(Counter(r["group"].split(":")[0] for r in drafts)),

@@ -43,6 +43,24 @@ Also only with decide.pdf_number_rows (R3 batches):
   gets no PDF digits from the grid either: those digits are glyph numbers, so no red "digits" flag, no
   "gemini+pdf" cell and no "matches the PDF digits" rule comes from them (pilot r3p1: 11 false red flags on one
   table).
+decide.accept.machine_confirmed (default false; R3 batches with structure.rule r3v2, T's decision of 10 Dec 2026):
+a table becomes status machine_confirmed (no person needed, final stays empty; the export takes the decided grid) when
+r3_confirm.py confirmed its structure (result "confirm") and nothing in machine_blockers holds: a cell whose digits
+differ from the PDF number ("digits" flag, by slot or in its row), a totals row that does not add up ("total"), the
+PDF row check finding missing, extra, mixed or mirrored rows (its "rows:" and "columns:" flags), a character-loop
+retry of Gemini (result field retry "char_loop" or a "gemini_charloop" result), a Gemini answer cut at the token cap
+(finish "length"), a "not a table" answer, an unreadable-cell mark in a cell ([غير مقروء], [unreadable] or
+[illegible]), rows of the decided grid that do not add up, or an edit a person saved in the review page (final with
+edited_by). Cells read by Gemini alone do not block: T trusts Gemini's text. "form" flags (same digits printed in
+another form) and cells settled by the PDF-then-Gemini rule do not block either: their text is Gemini's or a reading
+equal to the PDF. The answer is kept in the decided result as "machine": {confirmed, checks, why (the structure
+rule's reason), blockers}, and a table flag of kind "machine" says it in the review page ("machine-confirmed: ..."
+or "to a person: ..."). Tables with status machine_confirmed are decided again on a rerun; person-reviewed tables
+never are. A table with a confirmed free repair (result "repair", r3_repair.py) is decided on the repaired grid
+(repaired_structure: support Gemini alone, no Nuqta/AIN readings, the structure step's direction and disagreement
+notes dropped since the repair settled them), with the repair's rule answer and "repaired: ..." among the checks.
+Likewise a table whose confirmed grid (result "confirm", field grid) differs in shape from the structure step's grid
+is decided on the confirmed grid (confirmed_grid), so the delivered grid is the one the rule confirmed.
 Approximate cell boxes (structure.approx_boxes, cellboxes.py; cell field box_how): a local reading from such a box
 may only confirm Gemini, as with local_only_confirm: the cell becomes "vote" when a reading equals Gemini's text after
 normalization, the text stays Gemini's, and a disagreement gives no flag (the box may be off). Only boxes placed from
@@ -148,8 +166,10 @@ def pdf_digit_order(g: dict, pdf: dict) -> bool:
     return rev > same
 
 
-def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
-    s = db.get(t["id"], "structure")["data"]
+def decide_table(db: DB, t, vcfg: dict, dcfg: dict, s: dict | None = None) -> dict:
+    """s: the structure result to decide on (default the table's "structure" result); a repaired one (r3_repair.py)
+    has local_readings False, so Nuqta and AIN readings, read in the old cell places, are not used."""
+    s = s or db.get(t["id"], "structure")["data"]
     g = json.loads(json.dumps(s["grid"]))
     pdf = pdf_digits(db, t["id"])
     layer = pdfnumbers.text_layer(db, t) if dcfg.get("pdf_number_rows") else None
@@ -157,8 +177,9 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
         pdf = {}
     gem_lines = {}
     sup = "pdfgrid" in (s.get("support") or [])
-    ra = (db.get(t["id"], "cellsA") or {}).get("data") or {}
-    rb = (db.get(t["id"], "cellsB") or {}).get("data") or {}
+    local_ok = s.get("local_readings", True)
+    ra = ((db.get(t["id"], "cellsA") or {}).get("data") or {}) if local_ok else {}
+    rb = ((db.get(t["id"], "cellsB") or {}).get("data") or {}) if local_ok else {}
     support = s.get("support") or []
     # Nuqta and AIN read the cell box. When the boxes come from a grid that does not agree with Gemini's
     # grid, a box may cover another cell, and two local readers reading the same wrong area agree with each
@@ -234,6 +255,79 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict) -> dict:
     if rows is not None:
         out["pdf_rows"] = rows
     return out
+
+
+UNREADABLE = re.compile(r"\[(?:غير مقروء|unreadable|illegible)\]", re.I)
+
+
+def machine_blockers(db: DB, t, g: dict, flags: list) -> list[str]:
+    """The red flags that keep a structure-confirmed table from machine_confirmed (see the module doc)."""
+    out = []
+    kinds = Counter(f.get("kind") for f in flags)
+    if kinds["digits"]:
+        out.append(f"{kinds['digits']} cells whose digits differ from the PDF number")
+    if kinds["total"]:
+        out.append(f"{kinds['total']} totals that do not add up")
+    rows = [f["note"] for f in flags if f.get("kind") == "structure" and f.get("note", "").startswith(("rows:",
+                                                                                                        "columns:"))]
+    if rows:
+        out.append("PDF row check: " + rows[0][:120])
+    r = db.get(t["id"], "gemini")
+    d = (r or {}).get("data") or {}
+    if d.get("retry") == "char_loop" or db.get(t["id"], "gemini_charloop"):
+        out.append("Gemini was read again after a character loop")
+    if d.get("finish") == "length":
+        out.append("Gemini's answer was cut at the token cap")
+    if t["status"] == "not_table" or (r and r["error"] == "not_table"):
+        out.append("Gemini answered not a table")
+    if any(UNREADABLE.search(c.get("text") or "") for c in g["cells"]):
+        out.append("a cell is marked unreadable")
+    if grid.from_cells(json.loads(json.dumps(g)))["problems"]:
+        out.append("rows of the decided grid do not add up")
+    final = json.loads(t["final"]) if t["final"] else None
+    if final and final.get("edited_by"):
+        out.append(f"edited in the review page by {final['edited_by']}")
+    return out
+
+
+def repaired(db: DB, t) -> dict | None:
+    """A confirmed repair of the table (r3_repair.py), or None."""
+    r = db.get(t["id"], "repair")
+    return r["data"] if r and r["ok"] and (r["data"] or {}).get("grid") else None
+
+
+def confirmed_grid(db: DB, t) -> tuple[dict, bool] | None:
+    """The grid the structure rule confirmed when it is not the structure step's grid: a confirmed repair's grid
+    (True), else the confirmed grid of "confirm" when its shape differs from the structure step's (False); None
+    otherwise."""
+    rep = repaired(db, t)
+    if rep:
+        return rep["grid"], True
+    c = (db.get(t["id"], "confirm") or {}).get("data") or {}
+    s = (db.get(t["id"], "structure") or {}).get("data") or {}
+    if c.get("confirmed") and c.get("grid") and s.get("grid") and grid.structure_agree(c["grid"], s["grid"]) < 1.0:
+        return c["grid"], False
+    return None
+
+
+def repaired_structure(db: DB, t, g: dict, is_repair: bool = True) -> dict:
+    s = (db.get(t["id"], "structure") or {}).get("data") or {}
+    drop = ("direction:", "structure:") if is_repair else ("structure:",)
+    return {**s, "grid": g, "support": ["gemini"], "local_readings": False,
+            "flags": [f for f in s.get("flags", []) if not f.startswith(drop)]}
+
+
+def machine_of(db: DB, t, g: dict, flags: list) -> dict:
+    """The decided result's "machine" entry: is the table machine-confirmed, and why (not)."""
+    c = (db.get(t["id"], "confirm") or {}).get("data")
+    rep = repaired(db, t)
+    blockers = machine_blockers(db, t, g, flags)
+    if rep:
+        c = {**rep["confirm"], "checks": rep["confirm"].get("checks", []) + ["repaired: " + ", ".join(rep["kinds"])]}
+    if not c:
+        return {"confirmed": False, "why": "the structure rule did not run", "checks": [], "blockers": blockers}
+    return {"confirmed": bool(c["confirmed"]) and not blockers, "why": c["why"], "checks": c.get("checks") or [],
+            "blockers": blockers, "structure_confirmed": bool(c["confirmed"]), "repaired": bool(rep)}
 
 
 def matching_reading(c: dict, v: dict) -> str | None:
@@ -353,10 +447,23 @@ def main() -> None:
     n, by = 0, Counter()
     auto_pages: dict[str, list] = {}
     for t in db.tables():
-        if t["status"] not in ("structured", "needs_review", "auto_ok") or (a.only and t["id"] not in a.only):
+        if t["status"] not in ("structured", "needs_review", "auto_ok", "machine_confirmed") or \
+                (a.only and t["id"] not in a.only):
             continue
-        d = decide_table(db, t, vcfg, cfg["decide"])
+        cg = confirmed_grid(db, t) if cfg["decide"]["accept"].get("machine_confirmed") else None
+        d = decide_table(db, t, vcfg, cfg["decide"], repaired_structure(db, t, *cg) if cg else None)
+        if cfg["decide"]["accept"].get("machine_confirmed"):
+            m = machine_of(db, t, d["grid"], d["flags"])
+            d["machine"] = m
+            d["flags"].append({"kind": "machine", "note": "machine-confirmed: " + "; ".join(m["checks"]) if
+                               m["confirmed"] else "to a person: " + "; ".join(
+                                   ([] if m.get("structure_confirmed") else [m["why"]]) + m["blockers"])})
         db.put(t["id"], "decided", True, d)
+        if d.get("machine", {}).get("confirmed"):
+            db.set_table(t["id"], status="machine_confirmed", flags=d["flags"])
+            by["machine confirmed"] += 1
+            n += 1
+            continue
         if d["accept"]:
             final = {**d["grid"], "by": f"auto: {d['accept']}", "ts": time.time()}
             db.set_table(t["id"], status="auto_ok", flags=d["flags"], final=final)

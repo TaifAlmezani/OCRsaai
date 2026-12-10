@@ -24,6 +24,12 @@ the number tokens of its cells in column order. Two rows are a near repeat when 
 pairs and the shared pairs are at least --near-share (default r3_pick's 0.4) of the larger label's pairs; pairs
 already reported as the same text or the same key are not reported again.
 
+Machine-confirmed rows (label_method model+machine_check, r3_export.MACHINE_METHOD; T's decision of 10 Dec 2026):
+the request does not list that value and wants a second person on every eval row, so these rows are not failed for
+it but counted apart, with a warning that names both points (T to agree them with the requester). Such a row must
+carry machine_checks, a non-empty list of strings, and may have checked_by null on the eval side. The report then
+counts person-checked and machine-confirmed rows separately for train and eval; without such rows it is as before.
+
 The quota part counts the rows against R3 (b) and (d): total, left to right, eval with a second checker, spans or
 several header rows, row-header column, totals row, styled, capture mix, tables per source, groups per split.
 Spans and header rows are read from the HTML, row_header and totals_row from the tables field, styled tables (a
@@ -44,7 +50,7 @@ from pathlib import Path
 import cv2
 
 from . import pdfnumbers, r3_format
-from .r3_export import REHEARSAL, dhash, draw
+from .r3_export import MACHINE_METHOD, REHEARSAL, dhash, draw
 from .r3_pick import DEFAULTS, Near, content_key, number_pairs, number_rows
 
 REQUIRED = ["id", "image", "text", "language", "source", "licence", "labeller", "checked_by", "label_method",
@@ -68,11 +74,12 @@ def figure_ok(text: str) -> bool:
 
 def check_row(r: dict, root: Path) -> tuple[list[str], dict | None]:
     bad = []
+    machine = r.get("label_method") == MACHINE_METHOD
     for k in REQUIRED:
         if k not in r:
             bad.append(f"field {k} is missing")
         elif k == "checked_by":
-            if r[k] is None and r.get("split") != "train":
+            if r[k] is None and r.get("split") != "train" and not machine:
                 bad.append("checked_by is null on an eval row")
             elif r[k] is not None and (not isinstance(r[k], str) or not r[k].strip()):
                 bad.append("checked_by is empty")
@@ -122,8 +129,11 @@ def check_row(r: dict, root: Path) -> tuple[list[str], dict | None]:
         bad.append(f"split {r['split']} is not the side the seed rule gives group {r['group']} ({draw(r['group'])})")
     if "styled" in r and not (isinstance(r["styled"], list) and all(isinstance(x, str) for x in r["styled"])):
         bad.append("styled is not a list of strings")
-    if "label_method" in r and r["label_method"] not in METHODS:
+    if "label_method" in r and r["label_method"] not in METHODS and not machine:
         bad.append(f"label_method {r['label_method']!r} is not one the request lists")
+    mc = r.get("machine_checks")
+    if machine and not (isinstance(mc, list) and mc and all(isinstance(x, str) and x for x in mc)):
+        bad.append("machine_checks is missing or empty on a machine-confirmed row")
     if "capture" in r and r["capture"] not in CAPTURES:
         bad.append(f"capture {r['capture']!r} is not one the request lists")
     if "languages" in r and not (isinstance(r["languages"], list) and all(isinstance(x, str) for x in r["languages"])):
@@ -271,8 +281,21 @@ def main() -> None:
     rep += [f"# R3 check: {root}", "", f"Rows: {n}. Rows that fail: {len(failed)}.", ""]
     if failed:
         rep += ["## Failing rows", ""] + [f"- {k}: {'; '.join(v)}" for k, v in sorted(failed.items())] + [""]
+    machine = [r for r in rows if r.get("label_method") == MACHINE_METHOD]
+    if machine:
+        m_ev = sum(1 for r in machine if r.get("split") == "eval")
+        warn = [f"{len(machine)} rows have label_method {MACHINE_METHOD}, which the request does not list (1.5: a "
+                f"model label without a person check is not accepted); {m_ev} of them are eval rows with no person "
+                "(1.6 wants two)"] + warn
     if warn:
         rep += ["## Warnings", ""] + [f"- {w}" for w in warn] + [""]
+    if machine:
+        person = [r for r in rows if r.get("label_method") != MACHINE_METHOD]
+        rep += ["## Who checked the rows", "", "| Rows | Train | Eval | All |", "|---|---|---|---|"]
+        for name, rs in (("Person-checked", person), ("Machine-confirmed, no person", machine)):
+            sp = Counter(r.get("split") for r in rs)
+            rep.append(f"| {name} | {sp['train']} | {sp['eval']} | {len(rs)} |")
+        rep.append("")
     rep += ["## Against R3 (b) and (d)", "", "| Item | Count | Share | Minimum | Target |", "|---|---|---|---|---|",
             line("Tables", n, None, *QUOTA["total"]),
             line("Laid out left to right", ltr, n, f"{QUOTA['ltr'][0]} and 40%", QUOTA["ltr"][1]),

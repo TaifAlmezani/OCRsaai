@@ -4,6 +4,8 @@
 #   qwen35     voter C, port 8003 (FP8 at load time to fit in 16 GB)
 #   qwen35t    the same model for whole tables (tables/qwen.py): longer context, fewer sequences
 #   candidate  bakeoff model on port 8004, set by ./ocr.sh bakeoff-serve <hf model id>
+#   pocrvl     PaddleOCR-VL-1.6 on port 8005, table structure for the R3 rule r3v2 (tables/pocrvl.py); weights already
+#              in DATA_ROOT/hf, so it runs offline
 # --max-num-seqs 32 keeps CUDA graph capture inside GPU memory.
 # All services use host networking; the QA page is on 127.0.0.1:7860.
 # DATA_ROOT from .env is mounted at /data in every container.
@@ -98,3 +100,16 @@ services:
               "--gpu-memory-utilization", "0.88", "--max-model-len", "4096", "--max-num-seqs", "32",
               "--limit-mm-per-prompt", '{"image": 1}']
     profiles: [candidate]
+
+  pocrvl:
+    <<: *vllm
+    environment:
+      <<: *env
+      VLLM_CACHE_ROOT: /data/home/.cache/vllm
+      TRITON_CACHE_DIR: /data/home/.cache/triton
+      HF_HUB_OFFLINE: "1"
+    command: ["PaddlePaddle/PaddleOCR-VL-1.6", "--served-model-name", "pocrvl",
+              "--host", "127.0.0.1", "--port", "8005",
+              "--gpu-memory-utilization", "0.6", "--max-model-len", "16384", "--max-num-seqs", "16",
+              "--no-enable-prefix-caching", "--limit-mm-per-prompt", '{"image": 1, "video": 0}']
+    profiles: [pocrvl]

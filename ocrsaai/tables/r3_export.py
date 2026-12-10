@@ -48,6 +48,22 @@ and, in, for, to, by, from, at, on, per). This reads a table's headers well when
 accents; a French table of bare nouns with no accent ("Total", "Population") is taken as English. The tables.db
 files are opened read-only.
 
+Machine-confirmed tables (structure rule r3v2 and decide.accept.machine_confirmed, T's decision of 10 Dec 2026: a
+table the machines confirm counts as approved): a table with status machine_confirmed goes out only when the batch's
+config.yaml sets r3_export.machine_confirmed: true, and only while no person has edited it in the review page without
+accepting it (that edit would be lost). Its label is the grid the review page shows for it (r3_review.shown_grid of the
+decided grid). The row says honestly that no person checked it: labeller "machine" (MACHINE_LABELLER), checked_by
+null, label_method "model+machine_check" (MACHINE_METHOD). The request (1.5) lists only person, pdf_text_layer+
+person_order, renderer and model+person, and says a model label without a person check is not accepted, so none of
+its values is true for such a row; this value is not in its list and r3_check reports it as such (T to agree with the
+requester). The row has one more field, machine_checks: what confirmed it, as short strings (the structure rule's
+checks, for example "page check: verified" and "column order: 12 rows in order", then "PDF numbers: 310 of 312 number
+cells match the text layer" when the row check ran). On the eval side (request 1.6: two people) such a row goes out
+only with r3_export.machine_eval true (tables.yaml default true, T's decision of 10 Dec); otherwise it is left out
+("eval, machine-confirmed, waits for a person"). A person-checked eval row without a second person goes out only
+with r3_export.person_eval_one_check true (default false: the request's rule; open for T). With none of these
+settings in a batch's config.yaml (batch 1, 2 and the earlier R3 exports) the output is the same as before.
+
 --photos (default none: no photo is read, the output is the same as without the option) uses the phone photos of
 printed pages that r3_photos.py accepted (DATA_ROOT/tables/<batch>/photos/photos.jsonl, status accepted, after
 the person's overrides). A photo carries the label of its table, so it goes out only when its table goes out.
@@ -94,6 +110,8 @@ LICENCE = {
             "SAMA statistics",
 }
 DOC_TYPE = {"gastat": "statistical_bulletin", "ummalqura": "official_gazette", "sama": "statistical_bulletin"}
+MACHINE_METHOD = "model+machine_check"
+MACHINE_LABELLER = "machine"
 REHEARSAL = "REHEARSAL ONLY: eval rows without a second check were let through (--dry-run-allow-unchecked). " \
             "This output must not be delivered."
 LATIN = re.compile(r"[A-Za-zÀ-ÿœŒ].*[A-Za-zÀ-ÿœŒ]")
@@ -186,7 +204,29 @@ def source_text(rec: dict, k: int, page_image: str) -> str:
     return "; ".join(parts)
 
 
-def why_out(t: sqlite3.Row, final: dict | None, people: dict) -> str | None:
+def batch_settings(batch: str) -> dict:
+    """r3_export settings of a batch: tables.yaml, then the batch's config.yaml (common.load_cfg, nothing written)."""
+    from .common import load_cfg
+    return {"machine_confirmed": False, "machine_eval": True, "person_eval_one_check": False,
+            **(load_cfg(batch, save=False).get("r3_export") or {})}
+
+
+def machine_checks(decided: dict) -> list[str]:
+    out = [str(x) for x in ((decided.get("machine") or {}).get("checks") or [])]
+    cnt = ((decided.get("pdf_rows") or {}).get("counts") or {}) if (decided.get("pdf_rows") or {}).get("ran") else {}
+    if cnt.get("number_cells"):
+        good = cnt.get("match", 0) + cnt.get("digits_match", 0)
+        out.append(f"PDF numbers: {good} of {cnt['number_cells']} number cells match the text layer")
+    return out
+
+
+def why_out(t: sqlite3.Row, final: dict | None, people: dict, machine_ok: bool = False) -> str | None:
+    if t["status"] == "machine_confirmed":
+        if not machine_ok:
+            return "machine-confirmed, the batch does not deliver machine-confirmed tables"
+        if final and final.get("edited_by"):
+            return "machine-confirmed, edited in the review page but not accepted"
+        return None
     if t["status"] == "auto_ok":
         return "accepted by a rule"
     if t["status"] in ("skipped", "not_table"):
@@ -281,6 +321,7 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
     ap.add_argument("--dry-run-allow-unchecked", action="store_true")
     ap.add_argument("--photos", choices=["none", "replace", "add"], default="none")
     a = ap.parse_args(argv)
+    from .r3_review import shown_grid
     people = read_people(a.people)
     out = Path(a.out)
     if out.exists() and any(out.iterdir()) and not (out / "r3_tables.jsonl").exists():
@@ -289,11 +330,14 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
         (out / d).mkdir(parents=True, exist_ok=True)
     rows, hashes, left, seen = [], [], Counter(), Counter()
     left_ids: dict[str, list[str]] = {}
-    n_photo, no_file = 0, []
+    n_photo, no_file, n_machine = 0, [], Counter()
+    any_machine = False
     for batch in dict.fromkeys(a.batches):
         path = (db_paths or {}).get(batch) or DATA / "tables" / batch / "tables.db"
         if not path.exists():
             raise SystemExit(f"no tables.db for {batch}: {path}")
+        bset = batch_settings(batch)
+        any_machine = any_machine or bool(bset["machine_confirmed"])
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         db.row_factory = sqlite3.Row
         phdir = DATA / "tables" / batch / "photos"
@@ -301,30 +345,47 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
         for t in db.execute("SELECT * FROM tables ORDER BY id"):
             seen[batch] += 1
             final = json.loads(t["final"]) if t["final"] else None
-            reason = why_out(t, final, people)
+            reason = why_out(t, final, people, bool(bset["machine_confirmed"]))
             p = db.execute("SELECT * FROM pages WHERE id=?", (t["page"],)).fetchone()
             rec = json.loads(p["rec"])
+            machine = t["status"] == "machine_confirmed"
             if reason is None:
                 if rec["source"] not in LICENCE:
                     raise SystemExit(f"{t['id']}: no licence known for source {rec['source']!r}")
                 group, group_name = group_of(rec)
                 split = split_of(group)
-                labeller = people[str(final["by"])]
-                checker_name = final.get("checked_by")
-                checked_by = people.get(str(checker_name)) if checker_name else None
-                if checker_name and checked_by is None:
-                    reason = f"second checker not in the people file ({checker_name})"
-                elif checked_by is not None and checked_by == labeller:
-                    reason = "labeller and checker are the same person"
-                elif split == "eval" and checked_by is None and not a.dry_run_allow_unchecked:
-                    reason = "eval, waiting for the second check"
+                if machine:
+                    res = {r["source"]: json.loads(r["data"]) if r["data"] else {} for r in db.execute(
+                        "SELECT source, data FROM results WHERE tbl=? AND source IN ('decided', 'inventory')",
+                        (t["id"],))}
+                    final = shown_grid(None, res.get("decided") or {}, res.get("inventory") or {})
+                    labeller, checker_name, checked_by = MACHINE_LABELLER, None, None
+                    if not final or not final.get("cells"):
+                        reason = "machine-confirmed, but no decided grid"
+                    elif split == "eval" and not bset["machine_eval"] and not a.dry_run_allow_unchecked:
+                        reason = "eval, machine-confirmed, waits for a person"
+                else:
+                    labeller = people[str(final["by"])]
+                    checker_name = final.get("checked_by")
+                    checked_by = people.get(str(checker_name)) if checker_name else None
+                    if checker_name and checked_by is None:
+                        reason = f"second checker not in the people file ({checker_name})"
+                    elif checked_by is not None and checked_by == labeller:
+                        reason = "labeller and checker are the same person"
+                    elif split == "eval" and checked_by is None and not a.dry_run_allow_unchecked and \
+                            not bset["person_eval_one_check"]:
+                        reason = "eval, waiting for the second check"
             if reason:
                 left[reason] += 1
                 left_ids.setdefault(reason, []).append(t["id"])
                 continue
             rid = "R3_" + t["id"]
             crop = crop_of(t, p)
-            row = row_of(t, rec, final, group, group_name, split, labeller, checked_by)
+            row = row_of(t, rec, final, group, group_name, split, labeller, checked_by,
+                         MACHINE_METHOD if machine else "model+person")
+            if machine:
+                row["machine_checks"] = machine_checks(res.get("decided") or {})
+                n_machine[split] += 1
             page_image = row["page_image"]
             if not (out / page_image).exists():
                 shutil.copyfile(local(p["image"]), out / page_image)
@@ -372,8 +433,12 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
     rep += [f"# R3 export: {', '.join(dict.fromkeys(a.batches))}", "",
             f"Tables in the databases: {sum(seen.values())} ({', '.join(f'{b} {n}' for b, n in seen.items())})",
             f"Exported: {len(rows)} (train {by_split['train']}, eval {by_split['eval']}; "
-            f"eval without a second check {sum(1 for r in rows if r['split'] == 'eval' and not r['checked_by'])})",
-            f"Left out: {sum(left.values())}", "", "| Left out because | Tables |", "|---|---|"]
+            f"eval without a second check {sum(1 for r in rows if r['split'] == 'eval' and not r['checked_by'])})"]
+    if any_machine:
+        rep += [f"Machine-confirmed, no person (label_method {MACHINE_METHOD}): train {n_machine['train']}, eval "
+                f"{n_machine['eval']}. Person-checked: train {by_split['train'] - n_machine['train']}, eval "
+                f"{by_split['eval'] - n_machine['eval']}."]
+    rep += [f"Left out: {sum(left.values())}", "", "| Left out because | Tables |", "|---|---|"]
     rep += [f"| {k} | {v} |" for k, v in left.most_common()]
     rep += ["", f"People file: {a.people}", f"Split registry: {SPLITS}", ""]
     if a.photos != "none":
@@ -387,7 +452,7 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
     (out / "export_report.md").write_text("\n".join(rep) + "\n")
     print("\n".join(rep))
     return {"seen": dict(seen), "exported": len(rows), "by_split": dict(by_split), "left": dict(left),
-            "photo_rows": n_photo}
+            "photo_rows": n_photo, "machine": dict(n_machine)}
 
 
 if __name__ == "__main__":

@@ -160,7 +160,10 @@ def own_hint(rec: dict, t) -> str | None:
     return dirs.get(str(t["k"])) if dirs and t is not None else None
 
 
-def decide(t, rec: dict, src: dict, qwen_tried: bool = False) -> dict:
+def directed(t, rec: dict, src: dict) -> tuple[str, str | None, dict, list[str]]:
+    """The first part of decide: the chosen direction, the table's own hint, every source grid brought to that
+    direction (name -> grid, empty grids left out) and the direction flags. pagecheck.py and r3_confirm.py use it to
+    see Gemini's grid exactly as the vote saw it."""
     flags = []
     own = own_hint(rec, t)
     want = "ltr" if rec.get("direction_hint") == "ltr" else "rtl"
@@ -198,6 +201,11 @@ def decide(t, rec: dict, src: dict, qwen_tried: bool = False) -> dict:
         if qdir != want:
             qwen = grid.mirror(qwen)
     have = {k: v for k, v in (("pdfgrid", pdf), ("gemini", gem), ("tsr", tsr), ("qwen", qwen)) if v and v["cells"]}
+    return want, own, have, flags
+
+
+def decide(t, rec: dict, src: dict, qwen_tried: bool = False) -> dict:
+    want, own, have, flags = directed(t, rec, src)
     names = list(have)
     agree = {f"{a}~{b}": round(grid.structure_agree(have[a], have[b]), 3) for i, a in enumerate(names) for b in names[i + 1:]}
 
@@ -267,6 +275,20 @@ def decide(t, rec: dict, src: dict, qwen_tried: bool = False) -> dict:
             "scan": scan, "flags": flags}
 
 
+def sources(db: DB, t, rec: dict) -> dict:
+    """The stored grids of the structure sources of a table, the PDF grid moved into crop pixels."""
+    own = own_hint(rec, t)
+    box, scale = json.loads(t["box"]), t["scale"]
+    src = {}
+    for name in ("pdfgrid", "gemini", "tsr", "qwen"):
+        r = db.get(t["id"], name)
+        if r and r["ok"] and r["data"]:
+            g = r["data"]["grid"] if "grid" in r["data"] else r["data"]
+            rtl = g.get("dir") == "rtl" if own is not None else table_hint(rec, t["k"]) != "ltr"
+            src[name] = to_crop_boxes(g, box, scale, t["rotation"] or 0, rtl) if name == "pdfgrid" else g
+    return src
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("batch")
@@ -293,13 +315,7 @@ def main() -> None:
         rec = json.loads(db.page(t["page"])["rec"])
         box, scale = json.loads(t["box"]), t["scale"]
         own = own_hint(rec, t)
-        src = {}
-        for name in ("pdfgrid", "gemini", "tsr", "qwen"):
-            r = db.get(t["id"], name)
-            if r and r["ok"] and r["data"]:
-                g = r["data"]["grid"] if "grid" in r["data"] else r["data"]
-                rtl = g.get("dir") == "rtl" if own is not None else table_hint(rec, t["k"]) != "ltr"
-                src[name] = to_crop_boxes(g, box, scale, t["rotation"] or 0, rtl) if name == "pdfgrid" else g
+        src = sources(db, t, rec)
         d = decide(t, rec, src, qwen_tried=db.get(t["id"], "qwen") is not None)
         gr = db.get(t["id"], "gemini")
         d["flags"] = d.get("flags", []) + retry_flags(gr) + band_dir_flags(gr)

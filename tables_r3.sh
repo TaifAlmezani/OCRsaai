@@ -8,7 +8,18 @@
 #   ./tables_r3.sh <batch> gemini         Gemini through OpenRouter (paid; gemini.budget_usd is the hard stop)
 #   ./tables_r3.sh <batch> label_rest     everything after Gemini: structure, qwen when needed, structure, cells,
 #                                         decide, report
+#                                         With structure.rule r3v2 in the batch's config.yaml, after the structure
+#                                         vote: pagecheck, pocrvl (GPU), confirm, repair (free repairs); cells
+#                                         (Nuqta, AIN) only when cells.run is true
 #   ./tables_r3.sh <batch> <step>         one step: crops | pdfgrid | gpu | structure | qwen | cells | decide | report
+#                                         | pagecheck | pocrvl | confirm | repair
+#   ./tables_r3.sh <batch> reread [--run]
+#                                     list the Gemini re-reads with a hint for tables still not confirmed, with the
+#                                     cost; paid calls only with --run, under reread.max_usd (ocrsaai/tables/r3_reread.py)
+#   ./tables_r3.sh all queue [--budget N] [--write]
+#                                     T's pages across the R3 batches (r3_collect.batches), at most
+#                                     review.budget_pages, every case covered once first, and how every other
+#                                     table ends (ocrsaai/tables/r3_queue.py); without --write it only prints
 #   ./tables_r3.sh <batch> review [--port 7871] [--no-login --reviewer <name>]
 #                                     review page with first and second checks (ocrsaai/tables/r3_review.py)
 #   ./tables_r3.sh <batch> export --out <dir> [--people <yaml>] [--dry-run-allow-unchecked]
@@ -32,10 +43,12 @@ UVT=("${UV[@]}" --with httpx --with pdfplumber --with pypdfium2)
 DC=(docker compose)
 serve() { "${DC[@]}" --profile "$1" up -d "$1"; }
 stop()  { "${DC[@]}" --profile "$1" stop "$1" >/dev/null 2>&1 || true; "${DC[@]}" --profile "$1" rm -f "$1" >/dev/null 2>&1 || true; }
-gpu_free() { for s in nuqta ain qwen35 qwen35t candidate; do stop "$s"; done; }
+gpu_free() { for s in nuqta ain qwen35 qwen35t candidate pocrvl; do stop "$s"; done; }
 with_server() { local svc=$1; shift; gpu_free; serve "$svc"; trap 'stop '"$svc"'; exit 130' INT TERM
                 "$@" || true; stop "$svc"; trap - INT TERM; }
 log() { echo "$(date '+%F %T') [$B] $*"; }
+setting() { "${UVT[@]}" python -c "from ocrsaai.tables.common import load_cfg; c = load_cfg('$B', save=False)
+v = c$1; print(str(v).lower())"; }
 
 case "$STEP" in
   pick)      "${UVT[@]}" python -m ocrsaai.tables.r3_pick "$B" "$@"
@@ -50,6 +63,13 @@ case "$STEP" in
              with_server ain "${UVT[@]}" python -m ocrsaai.tables.cells "$B" --voter B "$@" ;;
   decide)    "${UVT[@]}" python -m ocrsaai.tables.decide "$B" "$@" ;;
   report)    "${UVT[@]}" python -m ocrsaai.tables.report "$B" "$@" ;;
+  pagecheck) "${UVT[@]}" python -m ocrsaai.tables.pagecheck "$B" "$@" ;;
+  pocrvl)    with_server pocrvl "${UVT[@]}" python -m ocrsaai.tables.pocrvl "$B" "$@" ;;
+  confirm)   "${UVT[@]}" python -m ocrsaai.tables.r3_confirm "$B" "$@" ;;
+  repair)    "${UVT[@]}" python -m ocrsaai.tables.r3_repair "$B" "$@" ;;
+  reread)    "${UVT[@]}" python -m ocrsaai.tables.r3_reread "$B" "$@" ;;
+  queue)     if [ "$B" = all ]; then "${UV[@]}" --with fastapi python -m ocrsaai.tables.r3_queue "$@"
+             else "${UV[@]}" --with fastapi python -m ocrsaai.tables.r3_queue --batches "$B" "$@"; fi ;;
   label_free)
     log "crops";            "$0" "$B" crops
     log "pdf grids";        "$0" "$B" pdfgrid
@@ -60,7 +80,17 @@ case "$STEP" in
       log "Qwen on tables the vote did not settle"; "$0" "$B" qwen
       log "structure vote again"; "$0" "$B" structure
     fi
-    log "cells (Nuqta, then AIN)"; "$0" "$B" cells
+    if [ "$(setting "['structure'].get('rule', 'vote')")" = r3v2 ]; then
+      log "page check"; "$0" "$B" pagecheck
+      log "PaddleOCR-VL (GPU)"; "$0" "$B" pocrvl
+      log "structure rule r3v2"; "$0" "$B" confirm
+      log "free repairs"; "$0" "$B" repair
+    fi
+    if [ "$(setting "['cells'].get('run', True)")" = true ]; then
+      log "cells (Nuqta, then AIN)"; "$0" "$B" cells
+    else
+      log "cells skipped (cells.run false)"
+    fi
     log "decide"; "$0" "$B" decide
     log "report"; "$0" "$B" report
     log "done: open the review page with ./tables_r3.sh $B review --no-login --reviewer T" ;;
