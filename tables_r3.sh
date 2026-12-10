@@ -110,5 +110,6 @@ case "$STEP" in
   photos) "${UV[@]}" --with pillow python -m ocrsaai.tables.r3_photos intake "$B" "$@" ;;
   augment) if [ "$B" = all ]; then "${UV[@]}" --with fastapi --with pillow python -m ocrsaai.tables.r3_augment "$@"
            else "${UV[@]}" --with fastapi --with pillow python -m ocrsaai.tables.r3_augment --batches "$B" "$@"; fi ;;
+  hf) "${UV[@]}" --with datasets --with pillow --with huggingface_hub python -m ocrsaai.tables.r3_hf_push "$@" ;;
   *) echo "unknown step $STEP" >&2; exit 1 ;;
 esac
