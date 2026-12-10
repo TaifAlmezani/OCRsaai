@@ -38,7 +38,9 @@
   .tb.ok .st { color: var(--ok); }
   .tb.no .st { color: var(--warn); }
   .tb table { border-collapse: collapse; font-size: 12px; }
-  .tb td, .tb th { border: 1px solid #b8bec9; padding: 2px 6px; vertical-align: top; }
+  .tb td, .tb th { border: 1px solid #b8bec9; padding: 2px 6px; vertical-align: top; unicode-bidi: plaintext; }
+  .tb table[dir=rtl] td, .tb table[dir=rtl] th { text-align: right; }
+  .tb table[dir=ltr] td, .tb table[dir=ltr] th { text-align: left; }
   .tb th { background: var(--soft); }
   .tb caption { font-weight: 600; padding: 4px; }
   .miss { margin: 12px 0; padding: 10px; border: 1px solid var(--bad); color: var(--bad); border-radius: 6px; direction: ltr; }
