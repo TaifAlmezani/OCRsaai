@@ -37,10 +37,19 @@ these rules applied to every cell line and the caption; the export writes delive
 table follows them whatever the review page stored. The saved grid and to_html stay as they are (gemini.py and the
 review page use to_html too). rule_breaks(g) lists the cells and caption that break them; the checker fails such a
 row.
+
+Part of a table (a phone photo that shows only some rows and columns, r3_photos.py): view(g, r0, r1, c0, c1) is the
+grid of grid rows r0..r1 and columns c0..c1 (inclusive, the grid's own order), cells moved to start at 0, or None
+when a cell crosses the edge of that range (a span cut in half is never guessed). The caption goes (it is not part
+of the rows); totals_row is derived again from the rows in view; row_header stays only when column 0 is in view, else
+it is false. grid_sig(g) is a short hash of the cell layout (r, c, rs, cs of every cell): a view is cut from the grid
+whose signature it was measured on, so a person changing the structure later voids the view instead of shifting it.
 """
 from __future__ import annotations
 
+import hashlib
 import html as htmllib
+import json
 import re
 from html.parser import HTMLParser
 
@@ -343,3 +352,30 @@ def table_meta(g: dict) -> dict:
     return {"dir": direction(g), "row_header": rh, "totals_row": tot,
             "has_spans": any(c.get("rs", 1) > 1 or c.get("cs", 1) > 1 for c in g["cells"]),
             "header_rows": head_rows(g)}
+
+
+def grid_sig(g: dict) -> str:
+    key = sorted((int(c["r"]), int(c["c"]), int(c.get("rs", 1)), int(c.get("cs", 1))) for c in g["cells"])
+    return hashlib.sha1(json.dumps(key).encode()).hexdigest()[:12]
+
+
+def view(g: dict, r0: int, r1: int, c0: int, c1: int) -> dict | None:
+    cells = []
+    for c in g["cells"]:
+        rs, cs = c.get("rs", 1), c.get("cs", 1)
+        rows_in = r0 <= c["r"] and c["r"] + rs - 1 <= r1
+        cols_in = c0 <= c["c"] and c["c"] + cs - 1 <= c1
+        rows_out = c["r"] + rs - 1 < r0 or c["r"] > r1
+        cols_out = c["c"] + cs - 1 < c0 or c["c"] > c1
+        if rows_out or cols_out:
+            continue
+        if not (rows_in and cols_in):
+            return None
+        cells.append({**c, "r": c["r"] - r0, "c": c["c"] - c0})
+    out = {k: v for k, v in g.items() if k not in ("cells", "caption", "totals_row", "row_header")}
+    out.update({"cells": cells, "n_rows": r1 - r0 + 1, "n_cols": c1 - c0 + 1})
+    out["row_header"] = g["row_header"] if c0 == 0 and isinstance(g.get("row_header"), bool) else (
+        None if c0 == 0 else False)
+    if out["row_header"] is None:
+        del out["row_header"]
+    return out

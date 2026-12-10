@@ -71,8 +71,20 @@ replace: a table with an accepted photo is delivered as the photo instead of the
 images/<id>.jpg (the photo crop), capture "phone_photo", conditions (the list, may be empty), source with
 "; phone photo of the printed page" appended; with several photos the first by photo file name. add: the digital
 row stays and every accepted photo is a second row "R3_<table id>_ph<i>" in the same way. Every other field is the
-table's own. A photo crop was turned upright with the table's rotation at intake time; when tables.rotation changed
+table's own, plus view ({"kind": "full"}, or {"kind": "partial", "rows": [r0, r1], "cols": [c0, c1], "of":
+[n_rows, n_cols]}, 0-based and inclusive) and turned_upright_deg (the clockwise turn applied to the photo to make
+the crop upright). A partial view carries the label cut to its whole rows and columns (r3_format.view: header rows
+only when inside the view, spans kept whole, caption dropped); it is left out, and counted in the report, when the
+saved label's grid differs from the grid seen at intake or the view would cut a merged cell. replace uses only
+full views. A photo crop was turned upright with the table's rotation at intake time; when tables.rotation changed
 since, the crop is turned by the difference on export.
+
+--augmented <folder> (default off) adds the images r3_augment wrote there: an augmented row goes out only when its
+source row (a digital table row, or a photo row with --photos add) goes out in this export and is on the train side;
+it carries the source row's label and fields, with its own id, image, capture (the source's capture with
+simulated_photo true for a digital source, phone_photo with the photo's conditions for a photo source),
+augmented true, augmented_from (the source row id) and augment (seed, copy, transforms and their values, matrix,
+text_px, blur_px, fidelity). r3_check counts these rows apart from the R3 minimums.
 """
 from __future__ import annotations
 
@@ -309,14 +321,80 @@ def accepted_photos(photos: Path) -> dict[str, list[dict]]:
     return out
 
 
-def photo_row(row: dict, rid: str, ph: dict) -> dict:
+def photo_view(grid: dict, ph: dict) -> tuple[dict | None, str | None]:
+    """The label a photo row carries: the table's label for a full view; for a partial view the label cut to the
+    view's rows and columns (r3_format.view), or None with the reason when the label's grid has changed since
+    intake or the view cuts a merged cell."""
+    v = ph.get("view") or {"kind": "full"}
+    if v["kind"] == "full":
+        return grid, None
+    if v.get("grid_sig") != r3_format.grid_sig(grid):
+        return None, "partial photo view: the label's grid changed since intake"
+    sub = r3_format.view(grid, v["rows"][0], v["rows"][1], v["cols"][0], v["cols"][1])
+    return (sub, None) if sub else (None, "partial photo view cuts a merged cell")
+
+
+def photo_row(row: dict, rid: str, ph: dict, label: dict | None = None) -> dict:
+    """The row of a photo of the table whose row is row. label: the grid of a partial view (None: the table's)."""
     new = {}
     for k, v in row.items():
         new[k] = {"id": rid, "image": f"images/{rid}.jpg", "source": f"{v}; phone photo of the printed page",
                   "capture": "phone_photo"}.get(k, v)
         if k == "capture":
             new["conditions"] = [str(c) for c in ph.get("conditions") or []]
+    v = ph.get("view") or {"kind": "full"}
+    if label is not None:
+        lab = r3_format.delivered(label)
+        meta = r3_format.table_meta(lab)
+        new["text"] = r3_format.to_html(lab)
+        new["tables"] = [{k: meta[k] for k in ("dir", "row_header", "totals_row")}]
+        new["has_spans"], new["header_rows"] = meta["has_spans"], meta["header_rows"]
+        langs = languages(lab)
+        if langs:
+            new["languages"] = langs
+        else:
+            new.pop("languages", None)
+    new["view"] = {"kind": v["kind"]} if v["kind"] == "full" else {
+        "kind": "partial", "rows": [v["rows"][0], v["rows"][1]], "cols": [v["cols"][0], v["cols"][1]],
+        "of": [v["n_rows"], v["n_cols"]]}
+    if ph.get("turned_upright_deg") is not None:
+        new["turned_upright_deg"] = ph["turned_upright_deg"]
     return new
+
+
+def augmented_rows(folder: Path, rows: list[dict], out: Path) -> tuple[list[dict], Counter]:
+    """Rows for the augmented images of folder/augmented.jsonl whose source row is among rows and on the train
+    side: the source row's fields (so its label, or its photo's partial-view label) with the augmented row's id,
+    image (copied to out/images), capture, conditions or simulated_photo, and augmented, augmented_from and
+    augment. Also the count of augmented rows left out by reason."""
+    by_id = {r["id"]: r for r in rows}
+    got, left = [], Counter()
+    path = folder / "augmented.jsonl"
+    for line in (open(path, encoding="utf-8") if path.is_file() else []):
+        if not line.strip():
+            continue
+        ag = json.loads(line)
+        src = by_id.get(ag.get("augmented_from"))
+        if src is None:
+            left["its source row is not delivered"] += 1
+            continue
+        if src["split"] != "train" or ag.get("split") != "train":
+            left["its source row is not on the train side"] += 1
+            continue
+        if not (folder / ag["image"]).is_file():
+            left["image file missing"] += 1
+            continue
+        row = {k: v for k, v in src.items() if k not in ("conditions", "simulated_photo")}
+        row.update({"id": ag["id"], "image": f"images/{Path(ag['image']).name}",
+                    "source": f"{src['source']}; augmented copy", "capture": ag["capture"]})
+        if ag["capture"] == "phone_photo":
+            row["conditions"] = [str(c) for c in ag.get("conditions") or []]
+        else:
+            row["simulated_photo"] = True
+        row.update({"augmented": True, "augmented_from": ag["augmented_from"], "augment": ag.get("augment")})
+        shutil.copyfile(folder / ag["image"], out / row["image"])
+        got.append(row)
+    return got, left
 
 
 def credit_of(src: dict) -> dict:
@@ -384,6 +462,7 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
     ap.add_argument("--photos", choices=["none", "replace", "add"], default="none")
     ap.add_argument("--rows", choices=["table", "page"], default=None,
                     help="one row per table crop or per full page (default: the batches' r3_export.rows)")
+    ap.add_argument("--augmented", help="folder written by r3_augment (augmented.jsonl, images/)")
     a = ap.parse_args(argv)
     if a.rows is None:
         modes = {batch_settings(b)["rows"] for b in dict.fromkeys(a.batches)}
@@ -404,7 +483,7 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
         (out / d).mkdir(parents=True, exist_ok=True)
     rows, hashes, left, seen = [], [], Counter(), Counter()
     left_ids: dict[str, list[str]] = {}
-    n_photo, no_file, n_machine = 0, [], Counter()
+    n_photo, n_partial, no_file, photo_left, n_machine = 0, 0, [], Counter(), Counter()
     any_machine = False
     for batch in dict.fromkeys(a.batches):
         path = (db_paths or {}).get(batch) or DATA / "tables" / batch / "tables.db"
@@ -442,15 +521,22 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
                     shot.append(ph)
                 else:
                     no_file.append(ph["crop"])
-            if a.photos == "replace" and shot:
-                shot = shot[:1]
-            else:
+            labels = []
+            for ph in shot:
+                lab, why = photo_view(ap["grid"], ph)
+                if why:
+                    photo_left[why] += 1
+                else:
+                    labels.append((ph, lab))
+            if a.photos == "replace":
+                labels = [x for x in labels if (x[0].get("view") or {"kind": "full"})["kind"] == "full"][:1]
+            if not (a.photos == "replace" and labels):
                 ip = out / "images" / f"{rid}.png"
                 cv2.imwrite(str(ip), crop)
                 hashes.append({"id": rid, "sha256": hashlib.sha256(ip.read_bytes()).hexdigest(),
                                "dhash": dhash(crop)})
                 rows.append(row)
-            for ph in shot:
+            for ph, lab in labels:
                 prid = rid if a.photos == "replace" else "R3_" + Path(ph["crop"]).stem
                 pp = out / "images" / f"{prid}.jpg"
                 turn = (t["rotation"] - ph.get("rotation", t["rotation"])) % 360
@@ -461,9 +547,16 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
                     shutil.copyfile(phdir / ph["crop"], pp)
                 hashes.append({"id": prid, "sha256": hashlib.sha256(pp.read_bytes()).hexdigest(),
                                "dhash": dhash(cv2.imread(str(pp)))})
-                rows.append(photo_row(row, prid, ph))
+                rows.append(photo_row(row, prid, ph, None if lab is ap["grid"] else lab))
                 n_photo += 1
+                n_partial += (ph.get("view") or {}).get("kind") == "partial"
         db.close()
+    aug_rows, aug_left = augmented_rows(Path(a.augmented), rows, out) if a.augmented else ([], Counter())
+    for r in aug_rows:
+        p = out / r["image"]
+        hashes.append({"id": r["id"], "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                       "dhash": dhash(cv2.imread(str(p)))})
+    rows += aug_rows
     keep = {Path(r["image"]).name for r in rows} | {Path(r["page_image"]).name for r in rows}
     for d in ("images", "pages"):
         for f in (out / d).iterdir():
@@ -482,24 +575,35 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
             f"Exported: {len(rows)} (train {by_split['train']}, eval {by_split['eval']}; "
             f"eval without a second check {sum(1 for r in rows if r['split'] == 'eval' and not r['checked_by'])})"]
     if any_machine:
-        rep += [f"Machine-confirmed, no person (label_method {MACHINE_METHOD}): train {n_machine['train']}, eval "
-                f"{n_machine['eval']}. Person-checked: train {by_split['train'] - n_machine['train']}, eval "
-                f"{by_split['eval'] - n_machine['eval']}."]
+        mrows = Counter(r["split"] for r in rows if r.get("label_method") == MACHINE_METHOD)
+        rep += [f"Machine-confirmed, no person (label_method {MACHINE_METHOD}): tables train {n_machine['train']}, "
+                f"eval {n_machine['eval']}; rows with their photo and augmented copies train {mrows['train']}, eval "
+                f"{mrows['eval']}. Person-checked rows: train {by_split['train'] - mrows['train']}, eval "
+                f"{by_split['eval'] - mrows['eval']}."]
     rep += [f"Left out: {sum(left.values())}", "", "| Left out because | Tables |", "|---|---|"]
     rep += [f"| {k} | {v} |" for k, v in left.most_common()]
     rep += ["", f"People file: {a.people}", f"Split registry: {SPLITS}", ""]
     if a.photos != "none":
         rep += [f"Phone photos (--photos {a.photos}): {n_photo} photo rows "
                 + ("delivered in place of the digital crop" if a.photos == "replace" else "added to the digital rows")
+                + f" ({n_partial} of them partial views)"
                 + f"; accepted photos whose crop file is missing: {len(no_file)}", ""]
+        rep += [f"- photo not delivered, {k}: {v}" for k, v in photo_left.most_common()] + (
+            [""] if photo_left else [])
         rep += [f"- missing: {c}" for c in no_file] + ([""] if no_file else [])
+    if a.augmented:
+        rep += [f"Augmented rows (--augmented {a.augmented}): {len(aug_rows)}, train only, not counted in the R3 "
+                "minimums by r3_check", ""]
+        rep += [f"- augmented row not delivered, {k}: {v}" for k, v in aug_left.most_common()] + (
+            [""] if aug_left else [])
     for k, ids in left_ids.items():
         if k.startswith(("eval", "saved by", "second checker", "labeller")):
             rep += [f"## {k}", ""] + [f"- {i}" for i in ids] + [""]
     (out / "export_report.md").write_text("\n".join(rep) + "\n")
     print("\n".join(rep))
     return {"seen": dict(seen), "exported": len(rows), "by_split": dict(by_split), "left": dict(left),
-            "photo_rows": n_photo, "machine": dict(n_machine)}
+            "photo_rows": n_photo, "machine": dict(n_machine), "photo_partial": n_partial,
+            "photo_left": dict(photo_left), "augmented_rows": len(aug_rows), "augmented_left": dict(aug_left)}
 
 
 if __name__ == "__main__":

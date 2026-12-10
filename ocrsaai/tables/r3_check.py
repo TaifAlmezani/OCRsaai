@@ -22,13 +22,20 @@ and a warning when they are on the same side. So are near repeats (the same tabl
 the same): the rule of r3_pick (module doc, Near repeats) on the label, its number rows being the HTML rows, each
 the number tokens of its cells in column order. Two rows are a near repeat when both labels have at least 20 number
 pairs and the shared pairs are at least --near-share (default r3_pick's 0.4) of the larger label's pairs; pairs
-already reported as the same text or the same key are not reported again.
+already reported as the same text or the same key are not reported again. Rows of one printed table (the same
+page_image and table_box_in_page: the digital crop, its phone photos and their augmented copies) are the same table
+on purpose and are not compared with each other.
 
 Machine-confirmed rows (label_method model+machine_check, r3_export.MACHINE_METHOD; T's decision of 10 Dec 2026):
 the request does not list that value and wants a second person on every eval row, so these rows are not failed for
 it but counted apart, with a warning that names both points (T to agree them with the requester). Such a row must
 carry machine_checks, a non-empty list of strings, and may have checked_by null on the eval side. The report then
 counts person-checked and machine-confirmed rows separately for train and eval; without such rows it is as before.
+
+Augmented rows (augmented: true, from r3_export --augmented) are checked like every row, and also: their source
+row (augmented_from) is in the folder with the same text and group, they are train, they have the augment record,
+and they are phone_photo only when their source is. They are counted on their own line and left out of every quota
+count below.
 
 The quota part counts the rows against R3 (b) and (d): total, left to right, eval with a second checker, spans or
 several header rows, row-header column, totals row, styled, capture mix, tables per source, groups per split.
@@ -255,7 +262,9 @@ def twins(rows: list[dict], dh: dict, near_share: float | None = DEFAULTS["near_
           owner: dict | None = None, image_sides: dict | None = None) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Pairs of rows that hold the same table: (id, other id, how) for pairs on different sides of the split, and
     warnings for pairs on the same side. rows may be one entry per table (owner: entry id -> row id; two entries of
-    one row are not compared); dh is keyed like rows, or by row id with image_sides giving those rows' sides."""
+    one row are not compared); dh is keyed like rows, or by row id with image_sides giving those rows' sides. Copies
+    of one printed table are one family and not reported: rows with the same page_image and table_box_in_page (the
+    digital crop, its phone photos and their augmented copies), else an augmented row and its source row."""
     by_text, by_key = defaultdict(list), defaultdict(list)
     side = {**(image_sides or {}), **{str(r.get("id")): r.get("split") for r in rows}}
     owner = owner or {}
@@ -287,6 +296,10 @@ def twins(rows: list[dict], dh: dict, near_share: float | None = DEFAULTS["near_
         for y in keys[i + 1:]:
             if bin(dh[x] ^ dh[y]).count("1") <= 4:
                 pairs.add((x, y, "images that look alike (dHash)"))
+    fam = {str(r.get("id")): f"{r['page_image']}|{json.dumps(r['table_box_in_page'])}"
+           if r.get("page_image") and r.get("table_box_in_page") is not None
+           else str(r.get("augmented_from") or r.get("id")) for r in rows}
+    pairs = {p for p in pairs if fam.get(p[0], p[0]) != fam.get(p[1], p[1])}
     bad, warn = [], []
     for x, y, how in sorted(pairs):
         if owner.get(x, x) == owner.get(y, y):
@@ -341,6 +354,20 @@ def main() -> None:
     for r in rows:
         if len(sides[r.get("group")]) > 1:
             fails[str(r.get("id"))].append(f"group {r.get('group')} is on both sides of the split")
+    by_id = {str(r.get("id")): r for r in rows}
+    for r in rows:
+        if r.get("augmented") is True:
+            k, src = str(r.get("id")), by_id.get(str(r.get("augmented_from")))
+            if src is None:
+                fails[k].append(f"augmented row whose source row {r.get('augmented_from')} is not in the folder")
+            elif src.get("text") != r.get("text") or src.get("group") != r.get("group"):
+                fails[k].append("augmented row whose label or group differs from its source row")
+            if r.get("split") != "train":
+                fails[k].append("augmented row not on the train side")
+            if not isinstance(r.get("augment"), dict):
+                fails[k].append("augmented row without its augment record")
+            if r.get("capture") == "phone_photo" and (src or {}).get("capture") != "phone_photo":
+                fails[k].append("augmented copy of a digital or scanned table marked phone_photo")
     sha, dh = defaultdict(list), {}
     for r in rows:
         p = root / str(r.get("image"))
@@ -376,6 +403,8 @@ def main() -> None:
         fails[owner.get(y, y)].append(f"{how} as {x}, which is on the other side of the split")
     failed = {k: v for k, v in fails.items() if v}
 
+    aug = [r for r in rows if r.get("augmented") is True]
+    rows = [r for r in rows if r.get("augmented") is not True]
     units = []
     for r in rows:
         g = grids.get(str(r.get("id")))
@@ -409,7 +438,7 @@ def main() -> None:
     n_groups = len({r.get("group") for r in rows})
     first = (root / "export_report.md").read_text().splitlines()[:1] if (root / "export_report.md").exists() else []
     rep = [REHEARSAL, ""] if first == [REHEARSAL] else []
-    rep += [f"# R3 check: {root}", "", f"Rows: {len(rows)}. Rows that fail: {len(failed)}.", ""]
+    rep += [f"# R3 check: {root}", "", f"Rows: {len(rows) + len(aug)}. Rows that fail: {len(failed)}.", ""]
     if pages:
         rep += [f"Full-page rows: {len(pages)}, holding {sum(len(grids.get(str(r.get('id'))) or []) for r in pages)} "
                 f"tables; table-crop rows: {len(rows) - len(pages)}. Every count below is per table: {n} tables.", ""]
@@ -438,6 +467,10 @@ def main() -> None:
             rep.append(f"| {name} | {sp['train']} | {sp['eval']} | {len(us)} |")
         txt = Counter((r.get("label_parts") or {}).get("page_text") for r in pages)
         rep += ["", f"Page text: saved by a person on {txt['model+person']} pages, Gemini only on {txt['model']}.", ""]
+    if aug:
+        rep += [f"Augmented rows: {len(aug)} (copies of {len({r.get('augmented_from') for r in aug})} source rows; "
+                f"capture {', '.join(f'{k} {v}' for k, v in Counter(r.get('capture') for r in aug).items())}). "
+                "Checked like every row, and not counted below.", ""]
     rep += ["## Against R3 (b) and (d)", "", "| Item | Count | Share | Minimum | Target |", "|---|---|---|---|---|",
             line("Tables", n, None, *QUOTA["total"]),
             line("Laid out left to right", ltr, n, f"{QUOTA['ltr'][0]} and 40%", QUOTA["ltr"][1]),

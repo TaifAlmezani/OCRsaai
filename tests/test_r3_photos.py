@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from ocrsaai.tables import common, r3_check, r3_export, r3_photos
+from ocrsaai.tables import common, r3_check, r3_export, r3_format, r3_photos
 from ocrsaai.tables.db import DB
 
 PHOTO_W, PHOTO_H = 2268, 3024
@@ -227,9 +227,9 @@ CASES = {
     "landscape_page": dict(pid="P3", seed=5, scale=0.85, angle=2, persp=0.03, turn=3),
     "shadow": dict(pid="P1", seed=6, scale=0.85, angle=1, persp=0.02, shadow=0.6),
     "low_light": dict(pid="P1", seed=7, scale=0.85, angle=1, persp=0.02, light=0.4, noise=5),
-    "mild_blur": dict(pid="P1", seed=8, scale=0.85, angle=1, persp=0.02, blur=2.0),
+    "mild_blur": dict(pid="P1", seed=8, scale=0.85, angle=1, persp=0.02, blur=4.0),
     "far": dict(pid="P1", seed=9, scale=0.6, angle=4, persp=0.04),
-    "too_far": dict(pid="P1", seed=12, scale=0.4, angle=2, persp=0.02),
+    "too_far": dict(pid="P1", seed=12, scale=0.18, angle=2, persp=0.02),
     "heavy_blur": dict(pid="P1", seed=10, scale=0.85, angle=1, persp=0.02, blur=9),
     "cut": dict(pid="P1", seed=11, scale=0.85, angle=1, persp=0.02, shift=(0.0, -0.35)),
 }
@@ -273,7 +273,7 @@ def test_intake_synthetic(batch):
         assert len(rows) == len(truth[name]), name
         for r in rows:
             assert r["page"] == CASES[name]["pid"]
-            assert r["how"] == ("features" if name == "heavy_blur" else "qr"), (name, r["how"])
+            assert r["how"] == ("features" if name in ("mild_blur", "heavy_blur") else "qr"), (name, r["how"])
             if ok:
                 assert r["status"] == "accepted", (name, r["reason"], r["measures"])
                 assert iou(r["quad"], truth[name][r["table"]]) >= 0.9, name
@@ -284,12 +284,13 @@ def test_intake_synthetic(batch):
                 assert upright_turn(crop, dig) == 0, name
                 assert r["crop"].startswith(f"crops/{r['table']}_ph") and r["crop"].endswith(".jpg")
             else:
-                assert r["status"] == "rejected" and not (r["crop"] or "").startswith("crops/")
+                assert r["status"] == "rejected" and not (r["crop"] or "").startswith("crops/"), \
+                    (name, r.get("view"), r["reason"])
     crops = [r["crop"] for rows in by.values() for r in rows if r["crop"]]
     assert len(crops) == len(set(crops)) and all((ph / c).exists() for c in crops)
     assert "blurred" in by["heavy_blur"][0]["reason"]
-    assert by["cut"][0]["reason"] == "table leaves the photo"
-    assert "narrower than 60%" in by["too_far"][0]["reason"]
+    assert by["cut"][0]["reason"].startswith("no clean visible part"), by["cut"][0]["reason"]
+    assert "too small" in by["too_far"][0]["reason"], by["too_far"][0]["reason"]
     assert (ph / "sheet_1.png").exists()
 
 
@@ -316,7 +317,8 @@ def test_intake_fallback_exif_rerun_overrides(batch):
     (ph / "in" / "broken.heic").write_bytes(b"not an image")
     rows = r3_photos.intake("ph")
     new = {r["photo"]: r for r in rows}
-    assert new["stranger.jpg"]["status"] == "rejected" and new["stranger.jpg"]["reason"] == "page not found"
+    assert new["stranger.jpg"]["status"] == "rejected"
+    assert new["stranger.jpg"]["reason"].startswith("page not matched with confidence")
     assert new["exif.jpg"]["status"] == "accepted", new["exif.jpg"]
     assert iou(new["exif.jpg"]["quad"], true_quad(H, T, boxes_of(batch, "P1")["P1_t0"][0])) >= 0.9
     assert new["exif.jpg"]["crop"] == "crops/P1_t0_ph2.jpg"
@@ -395,7 +397,8 @@ def test_export_photos(batch, monkeypatch, tmp_path):
     assert by["R3_P2_t1"]["conditions"] == []
     assert cv2.imread(str(tmp_path / "e2" / by["R3_P3_t0"]["image"])).shape[:2] == (500, 300)
     b1 = {r["id"]: r for r in base}["R3_P1_t0"]
-    assert {k: v for k, v in p1.items() if k not in ("image", "capture", "conditions", "source")} == \
+    photo_only = ("image", "capture", "conditions", "source", "view", "turned_upright_deg")
+    assert {k: v for k, v in p1.items() if k not in photo_only} == \
         {k: v for k, v in b1.items() if k not in ("image", "capture", "source")}
     assert not (tmp_path / "e2" / "images" / "R3_P1_t0.png").exists()
     assert check(tmp_path / "e2", monkeypatch) == 0
@@ -412,3 +415,96 @@ def test_export_photos(batch, monkeypatch, tmp_path):
     assert "conditions is not a list of strings" in r3_check.check_row({**p1, "conditions": "blur"},
                                                                          tmp_path / "e2")[0]
     assert r3_check.check_row(p1, tmp_path / "e2")[0] == []
+
+
+def ruled_grid():
+    """The label of P1_t0 as the printed 12 x 5 ruled table, every cell with its box in crop pixels."""
+    x0, y0, x1, y1 = PAGES["P1"][0]
+    return {"dir": "ltr", "by": "A", "n_rows": 12, "n_cols": 5, "cells": [
+        {"r": i, "c": j, "rs": 1, "cs": 1, "th": i == 0, "text": f"v{i}{j}",
+         "box": [j * (x1 - x0) / 5, i * (y1 - y0) / 12, (j + 1) * (x1 - x0) / 5, (i + 1) * (y1 - y0) / 12]}
+        for i in range(12) for j in range(5)]}
+
+
+def visible_rows_cols(H, T, w=PHOTO_W, h=PHOTO_H):
+    """The larger of the two blocks of the ruled P1 table that lie wholly inside the photo: the whole rows (all
+    columns), or the whole columns (all rows)."""
+    x0, y0, x1, y1 = PAGES["P1"][0]
+    inside = {}
+    for i in range(12):
+        for j in range(5):
+            q = true_quad(H, T, (x0 + j * (x1 - x0) / 5, y0 + i * (y1 - y0) / 12,
+                                 x0 + (j + 1) * (x1 - x0) / 5, y0 + (i + 1) * (y1 - y0) / 12))
+            inside[i, j] = bool((q[:, 0] >= 0).all() and (q[:, 0] < w).all() and (q[:, 1] >= 0).all()
+                                and (q[:, 1] < h).all())
+    rows = [i for i in range(12) if all(inside[i, j] for j in range(5))]
+    cols = [j for j in range(5) if all(inside[i, j] for i in range(12))]
+    if len(rows) * 5 >= len(cols) * 12:
+        return rows, list(range(5))
+    return list(range(12)), cols
+
+
+def test_partial_view_intake_and_export(batch, monkeypatch, tmp_path):
+    db = DB(batch / "tables" / "ph" / "tables.db")
+    db.set_table("P1_t0", final=ruled_grid())
+    db.c.close()
+    r3_photos.pack("ph", 10)
+    ind = batch / "tables" / "ph" / "photos" / "in"
+    sh, T = sheet_of(batch, "P1")
+    truth = {}
+    for name, shift in (("whole", (0.0, 0.0)), ("top_cut", (0.0, -0.35)), ("side_cut", (0.3, 0.0))):
+        img, H = photograph(sh, seed=11, scale=0.85, angle=1, persp=0.02, shift=shift)
+        cv2.imwrite(str(ind / f"{name}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        truth[name] = visible_rows_cols(H, T)
+    rows = {r["photo"].split(".")[0]: r for r in r3_photos.intake("ph")}
+    sig = r3_format.grid_sig(ruled_grid())
+    assert rows["whole"]["view"]["kind"] == "full" and rows["whole"]["view"]["grid_sig"] == sig
+    for name in ("top_cut", "side_cut"):
+        r = rows[name]
+        assert r["status"] == "accepted" and r["view"]["kind"] == "partial", (name, r["reason"])
+        assert r["view"]["grid_sig"] == sig and r["view"]["masked"]
+        want_rows, want_cols = truth[name]
+        got_rows = list(range(r["view"]["rows"][0], r["view"]["rows"][1] + 1))
+        got_cols = list(range(r["view"]["cols"][0], r["view"]["cols"][1] + 1))
+        assert set(got_rows) <= set(want_rows) and set(got_cols) <= set(want_cols), name
+        assert len(got_rows) >= len(want_rows) - 1 and len(got_cols) >= len(want_cols) - 1, name
+    reg = batch / "tables" / "r3" / "splits.json"
+    reg.parent.mkdir(parents=True)
+    reg.write_text(json.dumps({"seed": 20261206, "groups": {f"gastat:{s}": {"split": "train"}
+                                                            for s in ("P0", "P1")}}))
+    add = {r["id"]: r for r in export(batch, monkeypatch, tmp_path / "e", "--photos", "add")}
+    top = next(r for k, r in add.items() if k.startswith("R3_P1_t0_ph") and r["view"]["kind"] == "partial"
+               and r["view"]["cols"] == [0, 4])
+    r0, r1 = top["view"]["rows"]
+    assert top["view"]["of"] == [12, 5] and r0 > 0
+    assert top["text"].count("<tr>") == r1 - r0 + 1 and f">v{r0}0<" in top["text"] and ">v00<" not in top["text"]
+    assert top["header_rows"] == 0 and "<th" not in top["text"]
+    full = next(r for k, r in add.items() if k.startswith("R3_P1_t0_ph") and r["view"]["kind"] == "full")
+    assert full["text"] == add["R3_P1_t0"]["text"] and full["header_rows"] == 1
+    assert check(tmp_path / "e", monkeypatch) == 0
+    changed = ruled_grid()
+    changed["cells"] = [c for c in changed["cells"] if c["r"] != 11 or c["c"] > 1] + [
+        {"r": 11, "c": 0, "rs": 1, "cs": 2, "th": False, "text": "merged"}]
+    db = DB(batch / "tables" / "ph" / "tables.db")
+    db.set_table("P1_t0", final=changed)
+    db.c.close()
+    again = export(batch, monkeypatch, tmp_path / "e2", "--photos", "add")
+    assert [r["view"]["kind"] for r in again if r["id"].startswith("R3_P1_t0_ph")] == ["full"]
+    assert "the label's grid changed since intake" in (tmp_path / "e2" / "export_report.md").read_text()
+
+
+def test_format_view_and_grid_sig():
+    g = {"dir": "rtl", "row_header": True, "caption": "c", "totals_row": True, "cells": [
+        {"r": 0, "c": 0, "rs": 1, "cs": 2, "th": True, "text": "a"},
+        {"r": 1, "c": 0, "rs": 2, "cs": 1, "th": False, "text": "b"},
+        {"r": 1, "c": 1, "rs": 1, "cs": 1, "th": False, "text": "c"},
+        {"r": 2, "c": 1, "rs": 1, "cs": 1, "th": False, "text": "d"}]}
+    assert r3_format.grid_sig(g) == r3_format.grid_sig({"cells": list(reversed(g["cells"]))})
+    assert r3_format.grid_sig(g) != r3_format.grid_sig({"cells": g["cells"][:3]})
+    v = r3_format.view(g, 1, 2, 0, 1)
+    assert v["n_rows"] == 2 and v["n_cols"] == 2 and v["row_header"] is True
+    assert "caption" not in v and "totals_row" not in v
+    assert [(c["r"], c["c"], c["text"]) for c in v["cells"]] == [(0, 0, "b"), (0, 1, "c"), (1, 1, "d")]
+    assert r3_format.view(g, 1, 2, 1, 1)["row_header"] is False
+    assert r3_format.view(g, 0, 2, 1, 1) is None
+    assert r3_format.view(g, 2, 2, 0, 1) is None
