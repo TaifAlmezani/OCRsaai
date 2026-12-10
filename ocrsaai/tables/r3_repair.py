@@ -246,6 +246,7 @@ def main() -> None:
         return
     db = DB(batch_dir(a.batch) / "tables.db")
     agree = cfg["structure"]["agree"]
+    pagecheck.TEXT = bool(cfg["structure"].get("text_check", False))
     n = Counter()
     for t in db.tables():
         if t["status"] in ("skipped", "not_table", "reviewed", "exported"):

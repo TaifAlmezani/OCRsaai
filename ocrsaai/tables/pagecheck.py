@@ -69,8 +69,32 @@ Verdict:
 Column order (column_order, ported from T20's colorder.py): the order of each row's numbers on the page against the
 order of the row's cells, run on the grid the structure step chose (the grid that is delivered); see its doc. It is
 not part of the verdict; r3_confirm.py reads it.
+Text check (structure.text_check, R3 only, default off; T33): the row support of a table with words and few or no
+numbers. When the number check did not run (rows_ok None) and the text layer is not glyph codes, the rows are
+supported (rows_by "text") when the text check passes and its mirror test does not say "both ways". On the placed grid
+every cell's text is compared with the PDF words whose centre lies in its box, by their letters and digits without
+order (bag: NFKC, Arabic-Indic digits as Latin, hamza seats, alef maqsura and ta marbuta folded; the text layer holds
+Arabic words back to front and in presentation forms): a filled cell matches when its digits are the same and the
+letters agree to at least MATCH (0.8, 2 x shared / total); a header cell may match on its Arabic or its Latin part
+alone (bilingual headers whose text layer holds one language); a header cell whose box holds no word is left out
+(header text not in the layer); an empty cell matches when its box holds no word of two letters. It passes when at
+least 2 cells and 2 body rows are tested and every row matches, and none of these holds: a body row in which every
+filled cell holds the same 2 or more printed lines, or a rule across the table runs through it with words above and
+below (two rows written as one); a word of two letters beside the grid (a column the grid lacks); a line of words
+above or below the grid inside the outer rules of the frame or in two column bands (a row the grid lacks); a word
+left out as a title block (without_title cannot tell a title from a header row the grid lacks). Mirror test: the grid
+with its columns mirrored is placed again and checked the same way; "proved" when it fails, "both ways" when it passes
+too (no proof), "same both ways" when the mirror has the same text in every slot. A cell's words are never used to
+place it, apart from fill's match_text tie of a word cluster to the one column whose words it holds (fill deals bands
+in order, so this cannot swap two columns). On deliberately wrong grids made from the five R3 batches and batch 1
+(columns mirrored, two columns swapped, a row removed at the top, middle or end, two rows swapped, two rows merged, a
+span moved) the text check made 0 of them verified that were not verified without it (T33,
+docs/reviews/T33-sheets/README.md). Result field "text": {ok, cells, match, rows, rows_ok, distinct_rows, why,
+direction, mirror}; r3_confirm.py takes distinct_rows (rows with 2 different texts that match) of a passing,
+direction-proved check as tested column order.
 Result source "pagecheck": {verdict, dir, contra, soft, why, spans {n, rules, text, none, cut}, holes, numbers,
-rows_ok, snapped, fill, order {rows_ok, rows_reversed, rows_unknown, reversed} or null without a text layer}. Nothing else is written; tables a person saved are
+rows_ok, rows_by, text, snapped, fill, order {rows_ok, rows_reversed, rows_unknown, reversed} or null without a text
+layer}. Nothing else is written; tables a person saved are
 checked too (the result is only read by r3_confirm.py).
 """
 from __future__ import annotations
@@ -87,7 +111,7 @@ import cv2
 import numpy as np
 
 from . import cellboxes, grid, pdfnumbers, structure
-from .common import batch_dir, local
+from .common import add_cfg_args, batch_dir, load_cfg, local
 from .db import DB
 from .pdftext import AR_DIGITS
 
@@ -367,6 +391,129 @@ def letters(s: str) -> str:
     return "".join(sorted(ch for ch in unicodedata.normalize("NFKC", s) if ch.isalnum()))
 
 
+FOLD = str.maketrans("أإآٱىةؤئ", "اااايهوي")
+MATCH = 0.8
+
+
+def bag(s: str) -> Counter:
+    """The letters and digits of a text without order: NFKC (presentation forms as base letters), Arabic-Indic
+    digits as Latin, hamza seats, alef maqsura and ta marbuta folded."""
+    s = unicodedata.normalize("NFKC", (s or "").replace("(cid:", " ")).translate(AR_DIGITS).translate(FOLD)
+    return Counter(ch for ch in s if ch.isalnum())
+
+
+def same_text(a: Counter, b: Counter) -> float:
+    n = sum(a.values()) + sum(b.values())
+    return 2 * sum((a & b).values()) / n if n else 1.0
+
+
+def digits(b: Counter) -> Counter:
+    return Counter({k: v for k, v in b.items() if k.isdigit()})
+
+
+def halves(b: Counter) -> tuple[Counter, Counter]:
+    """The Arabic and the Latin letters of a bag, digits in both (a bilingual header cell whose text layer holds
+    one language only)."""
+    ar = Counter({k: v for k, v in b.items() if "\u0600" <= k <= "\u06ff" or k.isdigit()})
+    return ar, b - ar + digits(b)
+
+
+def letter_count(w: dict) -> int:
+    return sum(bag(w["text"]).values())
+
+
+def text_rows(g: dict, words: list, ER: list, EC: list, H_: list, th: float, cut: tuple = ()) -> dict:
+    """The text check of a placed grid (cell boxes set): see the module doc. Returns {ok, cells, match, rows,
+    rows_ok, distinct_rows, why}."""
+    tol = max(2.0, 0.35 * th)
+    rows: dict = {}
+    bad: list = []
+    n_chk = n_ok = 0
+    for c in g["cells"]:
+        ws = [w for w in words if inside(w, c["box"])]
+        want = bag(c.get("text") or "")
+        n = sum(want.values())
+        row = rows.setdefault(c["r"], {"head": True, "ok": True, "bags": set(), "cells": []})
+        row["head"] &= bool(c.get("th"))
+        row["cells"].append((c, ws))
+        if n:
+            have = bag(" ".join(w["text"] for w in ws))
+            ok = digits(want) == digits(have) and (same_text(want, have) >= MATCH or bool(c.get("th")) and any(
+                sum(part.values()) >= 2 and same_text(part, have) >= MATCH for part in halves(want)))
+            if not ok and c.get("th") and not ws:
+                continue
+            n_chk += 1
+            n_ok += ok
+            row["bags"].add(tuple(sorted(want.items())))
+        else:
+            ok = not any(letter_count(w) >= 2 for w in ws)
+        row["ok"] &= ok
+        if not ok and len(bad) < 3:
+            bad.append(f"r{c['r']} c{c['c']} " + ("text differs" if n else "empty cell over words"))
+    body = {r: x for r, x in rows.items() if not x["head"] and x["bags"]}
+    long_h = [p for p, a, z in H_ if min(z, EC[-1]) - max(a, EC[0]) >= 0.8 * (EC[-1] - EC[0])]
+    for r, x in body.items():
+        cs = x["cells"]
+        if any(c["rs"] > 1 for c, _ in cs):
+            continue
+        lines = [sorted((L["top"] + L["bottom"]) / 2 for L in cellboxes.text_lines(ws, strict=True))
+                 for c, ws in cs if (c.get("text") or "").strip()]
+        if len(lines) >= 2 and all(len(y) >= 2 and len(y) == len(lines[0]) and
+                                   all(abs(a - b) <= 0.5 * th for a, b in zip(y, lines[0])) for y in lines):
+            x["ok"] = False
+            bad.append(f"r{r}: every cell holds the same {len(lines[0])} printed lines")
+            continue
+        y0, y1 = min(c["box"][1] for c, _ in cs) + tol, max(c["box"][3] for c, _ in cs) - tol
+        ys = [(w["top"] + w["bottom"]) / 2 for _, ws in cs for w in ws]
+        if any(y0 < p < y1 and any(y < p for y in ys) and any(y > p for y in ys) for p in long_h):
+            x["ok"] = False
+            bad.append(f"r{r}: a rule across the table runs through the row")
+    out_x = [w for w in words if letter_count(w) >= 2 and ER[0] <= (w["top"] + w["bottom"]) / 2 <= ER[-1]
+             and not EC[0] - tol <= (w["x0"] + w["x1"]) / 2 <= EC[-1] + tol]
+    if out_x:
+        bad.append(f"{len(out_x)} words beside the grid")
+    title = [w for w in cut if letter_count(w) >= 2]
+    if title:
+        bad.append(f"{len(title)} words left out as a title block above the grid")
+    out_y = [w for w in words if letter_count(w) >= 2 and
+             not ER[0] - tol <= (w["top"] + w["bottom"]) / 2 <= ER[-1] + tol]
+    row_like = 0
+    for L in cellboxes.text_lines(out_y):
+        yc = (L["top"] + L["bottom"]) / 2
+        bands = set()
+        for k in cellboxes.clusters_of(L["words"], th):
+            bands.update(i for i in range(len(EC) - 1) if EC[i] - tol <= k["x0"] and k["x1"] <= EC[i + 1] + tol)
+        row_like += (len(long_h) >= 2 and min(long_h) < yc < max(long_h)) or len(bands) >= 2
+    if row_like:
+        bad.append(f"{row_like} lines of words above or below the grid inside the frame or in two columns")
+    rows_ok = sum(1 for x in body.values() if x["ok"])
+    ok = n_chk >= 2 and len(body) >= 2 and all(x["ok"] for x in rows.values()) and not out_x and not row_like and \
+        not title
+    return {"ok": ok, "cells": n_chk, "match": n_ok, "rows": len(body), "rows_ok": rows_ok,
+            "distinct_rows": sum(1 for x in body.values() if x["ok"] and len(x["bags"]) >= 2), "why": bad[:3]}
+
+
+def text_check(g: dict, ev: dict, crop_wh, table_box, scale: float, th: float, ER: list, EC: list) -> dict:
+    """The text check of the placed grid g and its mirror test (see the module doc)."""
+    words, H_ = ev["words"], ev["h_rules"]
+    cut = ev.get("title_words") or ()
+    out = text_rows(g, words, ER, EC, H_, th, cut)
+    m = grid.mirror(json.loads(json.dumps(g)))
+    by = {(c["r"], c["c"], c["rs"], c["cs"]): bag(c.get("text") or "") for c in g["cells"]}
+    if all(by.get((c["r"], c["c"], c["rs"], c["cs"])) == bag(c.get("text") or "") for c in m["cells"]):
+        out["direction"] = "same both ways"
+        return out
+    for c in m["cells"]:
+        c.pop("box", None)
+        c.pop("box_how", None)
+    m["box_agrees"] = None
+    edges = place(m, ev, crop_wh, table_box, scale, th, {})
+    mo = text_rows(m, words, *edges, H_, th, cut) if edges else {"ok": False, "match": 0}
+    out["mirror"] = {"ok": mo["ok"], "match": mo["match"]}
+    out["direction"] = "both ways" if mo["ok"] else "proved" if out["ok"] else "unproved"
+    return out
+
+
 def without_title(ev: dict, g: dict) -> dict:
     """The evidence without a title block printed inside the table frame (see the module doc)."""
     words = ev["words"]
@@ -391,16 +538,17 @@ def without_title(ev: dict, g: dict) -> dict:
         return ev
     keep = [i for i, m in enumerate(mid) if m >= cut]
     out = dict(ev, words=[words[i] for i in keep], h_rules=[r for r in ev["h_rules"] if r[0] >= cut - 1],
-               title_cut=cut)
+               title_cut=cut, title_words=[w for w, m in zip(words, mid) if m < cut])
     if len(ev.get("page_words") or []) == len(words):
         out["page_words"] = [ev["page_words"][i] for i in keep]
     return out
 
 
 def check(g: dict, ev: dict | None, crop_wh, numbers: dict | None = None, table_box=(0, 0),
-          scale: float = 1.0) -> dict:
+          scale: float = 1.0, text: bool = False) -> dict:
     """The page check of grid g (cells r, c, rs, cs, th, text; dir) against the PDF evidence ev in crop pixels
-    (words, h_rules, v_rules, page_words), with the row check's answer `numbers` (pdfnumbers.check_table)."""
+    (words, h_rules, v_rules, page_words), with the row check's answer `numbers` (pdfnumbers.check_table); text: run
+    the text check (structure.text_check)."""
     g = grid.from_cells(json.loads(json.dumps(g)))
     for c in g["cells"]:
         c.pop("box", None)
@@ -432,6 +580,11 @@ def check(g: dict, ev: dict | None, crop_wh, numbers: dict | None = None, table_
     end_rows(g, words, ER, EC, tol, out)
     holes(g, words_in, out)
     rows_ok = row_support(numbers, out)
+    if text and (numbers or {}).get("reason") != pdfnumbers.GLYPHS:
+        out["text"] = text_check(g, ev, crop_wh, table_box, scale, th, ER, EC)
+        if rows_ok is None and out["text"]["ok"] and out["text"]["direction"] != "both ways":
+            rows_ok = True
+            out["rows_by"] = "text"
     out["rows_ok"] = rows_ok
     from_pdf = all(h == "pdf" for h in hows if h)
     empty_part = any(x.startswith("span_empty") for x in out["soft"])
@@ -449,7 +602,9 @@ def check(g: dict, ev: dict | None, crop_wh, numbers: dict | None = None, table_
         if out["spans"]["none"]:
             why.append(f"{out['spans']['none']} spans without evidence")
         if not rows_ok:
-            why.append("number rows not all paired" if rows_ok is False else "no number check")
+            why.append("number rows not all paired" if rows_ok is False else
+                       "no number check" if "text" not in out else "no number check, text check: " +
+                       (", ".join(out["text"]["why"]) or out["text"]["direction"]))
         out["why"] = "; ".join(why)
     return out
 
@@ -524,6 +679,9 @@ def column_order(g: dict, words: list[dict]) -> dict:
     return {"rows_ok": ok, "rows_reversed": rev, "rows_unknown": unk, "reversed": reversed_rows}
 
 
+TEXT = False  # structure.text_check (R3 only, default off): run the text check
+
+
 def gemini_grid(db: DB, t, rec: dict) -> dict | None:
     """Gemini's grid of a table in the chosen direction, as the structure vote saw it, or None."""
     _, _, have, _ = structure.directed(t, rec, structure.sources(db, t, rec))
@@ -561,14 +719,17 @@ def check_table(db: DB, t, rec: dict, g: dict | None = None, order_grid: dict | 
     except Exception as e:
         numbers = {"ran": False, "reason": f"error {str(e)[:100]}"}
     w, h = (box[2] - box[0]) * scale, (box[3] - box[1]) * scale
-    return {**check(g, ev, (w, h), numbers, box, scale), "order": order}
+    return {**check(g, ev, (w, h), numbers, box, scale, TEXT), "order": order}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("batch")
     ap.add_argument("--redo", action="store_true")
+    add_cfg_args(ap)
     a = ap.parse_args()
+    global TEXT
+    TEXT = bool((load_cfg(a.batch, a.sets).get("structure") or {}).get("text_check", False))
     db = DB(batch_dir(a.batch) / "tables.db")
     n: dict = {}
     for t in db.tables():
