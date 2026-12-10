@@ -46,6 +46,23 @@ the printed lines of a cell; <caption> only for a title printed attached to the 
 r3_format.from_html, so the grid keeps cell lines, body th and caption; in bands, the header rows of a band are
 the rows inside its <thead>, later bands keep their body th and lines, and the joined grid keeps band 1's
 caption. Answers of the other prompt versions are read with grid.from_html as before.
+
+Prompt r3d (approved by T on 10 Dec; prompt r3 and the older versions send exactly what they sent before): r3 with
+one more sentence in rule 2 (ONE_CELL), and the table's own layout hint (table_dirs of the page row, r3_pick.py)
+as one line after the rules (DIR_LINES): rtl or ltr adds its line, unsure or no hint adds nothing. The line is in
+every call of the table: the whole read, the character-loop retry (before RETRY_LINE) and every band. Bands: band
+1 gets the hint's line; every later band gets the line of the table's direction, which is the hint when it is rtl
+or ltr, else the direction band 1 answered. With rtl or ltr, a band that answers the other direction is asked once
+more with DIR_AGAIN added (a whole read is not: the structure step flags it); the second answer is used when it is
+a table, its cost is added. The result keeps hint, band_dirs (each band's answered dir), want_dir and dir_retry
+(the bands asked again). Bands that still disagree are joined in the order Gemini wrote them, never turned round,
+and the joined grid gets the problem "bands disagree in direction" naming them; structure.py makes it a flag for
+the reviewer. A whole read keeps the hint in its result.
+Re-reading some tables of a batch with r3d (--only <ids>, gemini.prompt_version r3d, gemini.reuse_prompt_versions
+without the old version): before a table is read again, its stored gemini, gemini_loop and gemini_charloop answers
+made with another prompt version outside reuse_prompt_versions are moved to "<source>_was_<version>" (for example
+gemini_was_r3), so the old answer and its cost stay in tables.db and still count against the budget. Only r3d does
+this; the older versions overwrite as before.
 """
 from __future__ import annotations
 
@@ -108,10 +125,46 @@ repeated only so you know the columns: do not write it. Write only the rows belo
 with the same columns and direction as the header. Write no caption. Rows cut by the edge do not occur."""
 BAND_PLAIN = "\n\nThis image is a band of rows cut from a longer table. Write only the rows you see, all as <td> rows in <tbody>."
 BAND_PLAIN_R3 = "\n\nThis image is a band of rows cut from a longer table. Write only the rows you see, in <tbody>. Write no caption."
-PROMPTS = {"t1": PROMPT, "t2": PROMPT + NOT_TABLE_RULE, "r3": PROMPT_R3}
-R3_PROMPTS = {"r3"}
+ONE_CELL = " A header cell with Arabic above English is one cell; it does not mean label columns on both sides."
+PROMPT_R3D = PROMPT_R3.replace('If nothing decides, write dir="rtl".',
+                               'If nothing decides, write dir="rtl".' + ONE_CELL)
+DIR_LINES = {
+    "ltr": ('\n\nThis table is laid out left to right: its first column is the column on the left. Write '
+            '<table dir="ltr"> and start every row, header rows included, with its leftmost cell.'),
+    "rtl": ('\n\nThis table is laid out right to left: its first column is the column on the right. Write '
+            '<table dir="rtl"> and start every row, header rows included, with its rightmost cell.'),
+}
+DIR_AGAIN = ('\n\nAn earlier answer for this image wrote dir="{was}", but this table is laid out {how}. Write '
+             '<table dir="{want}"> and start every row, header rows included, with its {edge} cell.')
+PROMPTS = {"t1": PROMPT, "t2": PROMPT + NOT_TABLE_RULE, "r3": PROMPT_R3, "r3d": PROMPT_R3D}
+R3_PROMPTS = {"r3", "r3d"}
+HINT_PROMPTS = {"r3d"}
 RETRY_LINE = ("\nA word printed stretched (tatweel ـ) is written with one ـ at the place of the stretch, never more. "
               "Dot or dash leaders are written as three characters.")
+
+
+def table_dir(db: DB, t, prompt_version: str) -> str | None:
+    """The table's own layout hint (table_dirs of its page row: rtl, ltr or unsure), only for HINT_PROMPTS."""
+    if prompt_version not in HINT_PROMPTS:
+        return None
+    from .structure import own_hint
+    p = db.page(t["page"])
+    return own_hint(json.loads(p["rec"]), t) if p else None
+
+
+def prompt_text(prompt_version: str, direction: str | None) -> str:
+    """The prompt, with the direction line of HINT_PROMPTS when the direction is rtl or ltr."""
+    line = DIR_LINES.get(direction, "") if prompt_version in HINT_PROMPTS else ""
+    return PROMPTS[prompt_version] + line
+
+
+def again_line(was: str, want: str) -> str:
+    how, edge = ("right to left", "rightmost") if want == "rtl" else ("left to right", "leftmost")
+    return DIR_AGAIN.format(was=was, how=how, want=want, edge=edge)
+
+
+def answer_dir(g: dict) -> str:
+    return "rtl" if g.get("dir") == "rtl" else "ltr"
 
 
 def parse(h: str, prompt_version: str) -> dict:
@@ -226,8 +279,12 @@ def char_loop(text: str, finish: str | None, run_len: int) -> dict | None:
 async def read_whole(caller: Caller, db: DB, t, prompt_version: str, retry: bool = False) -> None:
     t0 = time.time()
     cap = token_cap(db, t, caller.cfg)
-    a = await caller.ask(PROMPTS[prompt_version] + (RETRY_LINE if retry else ""), data_url(t["crop"]), max_tokens=cap)
+    hint = table_dir(db, t, prompt_version)
+    a = await caller.ask(prompt_text(prompt_version, hint) + (RETRY_LINE if retry else ""), data_url(t["crop"]),
+                         max_tokens=cap)
     tag = {"retry": "char_loop"} if retry else {}
+    if prompt_version in HINT_PROMPTS:
+        tag["hint"] = hint
     if "error" in a:
         db.put(t["id"], "gemini", False, tag or None, error=a["error"], usd=a["usd"], seconds=time.time() - t0)
         return
@@ -326,6 +383,11 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
     H = img.shape[0]
     meta = {"model": caller.cfg["model"], "prompt": prompt_version, "effort": caller.cfg["effort"],
             "bands": [list(b) for b in bands], "banded": True}
+    hinted = prompt_version in HINT_PROMPTS
+    hint = table_dir(db, t, prompt_version)
+    fixed = hint if hint in DIR_LINES else None
+    if hinted:
+        meta["hint"] = hint
 
     def cap(a, b):
         return token_cap(db, t, caller.cfg, (b - a) / H)
@@ -337,8 +399,20 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
                    error="char_loop", seconds=time.time() - t0)
         return bool(run)
 
-    first = await caller.ask(PROMPTS[prompt_version] + BAND_FIRST, b64png(img[bands[0][0]:bands[0][1]]),
-                             max_tokens=cap(*bands[0]))
+    async def again(text, image, max_tokens, r):
+        """With a hint, a band that answers the other direction is asked once more with the direction stated
+        again; the new answer is used when it is a table, else the first one stays."""
+        h = grid.extract_table(r["text"])
+        was = answer_dir(parse(h, prompt_version))
+        if not fixed or was == fixed:
+            return r, False, 0.0
+        r2 = await caller.ask(text + again_line(was, fixed), image, max_tokens=max_tokens)
+        ok = "error" not in r2 and grid.extract_table(r2["text"]) and \
+            not char_loop(r2["text"], r2.get("finish"), caller.cfg["char_loop_run"])
+        return (r2 if ok else r), True, r2.get("usd", 0.0)
+
+    text1, img1 = prompt_text(prompt_version, hint) + BAND_FIRST, b64png(img[bands[0][0]:bands[0][1]])
+    first = await caller.ask(text1, img1, max_tokens=cap(*bands[0]))
     usd += first.get("usd", 0.0)
     if looped(1, first):
         return
@@ -346,8 +420,15 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
         db.put(t["id"], "gemini", False, {"bands": [list(b) for b in bands]}, usd=usd,
                error=f"band 1: {first.get('error') or 'no_table'}", seconds=time.time() - t0)
         return
+    retried = []
+    if hinted:
+        first, asked, more = await again(text1, img1, cap(*bands[0]), first)
+        usd += more
+        retried += [1] if asked else []
     h1 = grid.extract_table(first["text"])
     g1 = parse(h1, prompt_version)
+    want = fixed or answer_dir(g1)
+    base = prompt_text(prompt_version, want) if hinted else PROMPTS[prompt_version]
     parts.append(g1)
     n_head = head_count(h1, g1, prompt_version)
     # header strip: the first band down to the bottom of its header rows (row edges when known)
@@ -363,14 +444,15 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
             line = np.zeros((4, img.shape[1], 3), np.uint8)
             line[:] = (0, 0, 255)
             body = np.vstack([head, line, body])
-            text = PROMPTS[prompt_version] + (BAND_HEADER_R3 if r3 else BAND_HEADER)
+            text = base + (BAND_HEADER_R3 if r3 else BAND_HEADER)
         else:
-            text = PROMPTS[prompt_version] + (BAND_PLAIN_R3 if r3 else BAND_PLAIN)
-        return await caller.ask(text, b64png(body), max_tokens=cap(a, b))
+            text = base + (BAND_PLAIN_R3 if r3 else BAND_PLAIN)
+        image = b64png(body)
+        return text, image, cap(a, b), await caller.ask(text, image, max_tokens=cap(a, b))
 
     rest = await asyncio.gather(*(one(a, b) for a, b in bands[1:]))
     problems, heads = [], []
-    for k, r in enumerate(rest, 2):
+    for k, (_, _, _, r) in enumerate(rest, 2):
         usd += r.get("usd", 0.0)
         if looped(k, r):
             return
@@ -379,8 +461,24 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
             db.put(t["id"], "gemini", False, {"bands": [list(b) for b in bands]}, usd=usd,
                    error=f"band {k}: {r.get('error') or 'no_table'}", seconds=time.time() - t0)
             return
+    answers = [r for _, _, _, r in rest]
+    if hinted:
+        redone = await asyncio.gather(*(again(text, image, mt, r) for text, image, mt, r in rest))
+        for k, (r, asked, more) in enumerate(redone, 2):
+            answers[k - 2] = r
+            usd += more
+            retried += [k] if asked else []
+    for r in answers:
+        h = grid.extract_table(r["text"])
         parts.append(parse(h, prompt_version))
         heads.append(head_count(h, parts[-1], prompt_version))
+    if hinted:
+        dirs = [answer_dir(g) for g in parts]
+        meta.update(band_dirs=dirs, want_dir=want, dir_retry=retried)
+        odd = [k for k, d in enumerate(dirs, 1) if d != want]
+        if odd:
+            problems.append(f"bands disagree in direction: the table is {want}, band "
+                            f"{', '.join(map(str, odd))} wrote {'/'.join(sorted({dirs[k - 1] for k in odd}))}")
     # join: band 1 as is, later bands' body rows appended below
     cells = [dict(c) for c in g1["cells"]]
     r0 = g1["n_rows"]
@@ -392,13 +490,29 @@ async def read_banded(caller: Caller, db: DB, t, prompt_version: str, rows_per_b
                 continue  # Gemini wrote the context header again
             cells.append({**c, "r": c["r"] - hk + r0, "th": bool(r3 and c["th"])})
         r0 += g["n_rows"] - hk
-    joined = grid.from_cells({"dir": g1.get("dir"), "cells": cells,
+    joined = grid.from_cells({"dir": want if hinted else g1.get("dir"), "cells": cells,
                               **({"caption": g1["caption"]} if r3 and g1.get("caption") else {})})
     joined["problems"] = problems + joined["problems"]
     loop = grid.repeated_rows(joined)
     html = r3_format.to_html(joined) if r3 else grid.to_html(joined)
     db.put(t["id"], "gemini", not loop, {"html": html, "grid": joined, **meta},
            error="loop" if loop else "", usd=usd, seconds=time.time() - t0)
+
+
+def keep_old(db: DB, tid: str, keep: set) -> list[str]:
+    """Moves the stored answers of a prompt version outside keep to "<source>_was_<version>" before a re-read."""
+    moved = []
+    for src in ("gemini", "gemini_loop", "gemini_charloop"):
+        p = ((db.get(tid, src) or {}).get("data") or {}).get("prompt")
+        if not p or p in keep:
+            continue
+        to, n = f"{src}_was_{p}", 1
+        while db.get(tid, to):
+            n += 1
+            to = f"{src}_was_{p}_{n}"
+        db.move(tid, src, to)
+        moved.append(to)
+    return moved
 
 
 def pdf_rows(db: DB, tid: str) -> int:
@@ -437,6 +551,11 @@ async def run(batch: str, cfg: dict, only: list[str], limit: int) -> None:
         whole = whole[:limit]
         retry = retry[:max(0, limit - len(whole))]
         banded = banded[:max(0, limit - len(whole) - len(retry))]
+    if gcfg["prompt_version"] in HINT_PROMPTS:
+        for t in whole + retry + banded:
+            moved = keep_old(db, t["id"], keep)
+            if moved:
+                log.info("%s: earlier answers kept as %s", t["id"], ", ".join(moved))
     budget = Budget(db, gcfg["budget_usd"])
     log.info("gemini: %d tables to read whole, %d character-loop retries, %d in bands, %.2f USD spent so far, "
              "budget %.2f", len(whole), len(retry), len(banded), budget.spent, gcfg["budget_usd"])

@@ -83,6 +83,10 @@ class DB:
         return {"ok": bool(r["ok"]), "data": json.loads(r["data"]) if r["data"] else None, "error": r["error"],
                 "usd": r["usd"], "seconds": r["seconds"]}
 
+    def move(self, tid: str, source: str, to: str) -> None:
+        self.c.execute("UPDATE results SET source=? WHERE tbl=? AND source=?", (to, tid, source))
+        self.c.commit()
+
     def done(self, tid: str, source: str) -> bool:
         r = self.get(tid, source)
         return bool(r and r["ok"])

@@ -1,6 +1,6 @@
 """Structure vote: decides each table's direction and grid from the sources that exist, cheapest first.
 
-  python -m ocrsaai.tables.structure batch2 [--set qwen.enabled=false]
+  python -m ocrsaai.tables.structure batch2 [--only <table id> ...] [--set qwen.enabled=false]
 
 Sources: pdfgrid (exact, born-digital only; turned with the crop when the table is sideways), gemini (HTML
 with text), tsr (SLANeXt, left to right, mirrored here for right-to-left tables), qwen (Qwen3.5-9B HTML, only
@@ -24,6 +24,9 @@ cells.py and decide.py look up by slot stay in the chosen order. The grid's dir 
 pages keep "rtl" or null), and it keeps Gemini's cell lines and caption when Gemini's text is used.
 A table Gemini read with the shortened-tatweel retry (gemini.py, result field retry: "char_loop") whose text has ـ
 gets the flag TATWEEL_FLAG, so the reviewer checks the stretched words; results without that field get nothing.
+A banded Gemini answer of prompt r3d whose bands wrote different directions (result fields band_dirs, want_dir)
+gets the flag of band_dir_flags naming the bands; answers without those fields get nothing.
+--only runs the step on those tables alone (after a re-read of some tables), leaving the others as they are.
 structure.approx_boxes (default false; batch 1 and 2 ran without it): after the vote, every cell of the chosen
 grid without an exact box gets an approximate one from the PDF words, number tokens and rules and the table model
 (cellboxes.py; cell fields box, box_how, box_words). When the boxes came from a grid that does not agree
@@ -141,6 +144,14 @@ def retry_flags(r: dict | None) -> list[str]:
     """The flag of a Gemini answer made by the character-loop retry that has tatweel in its text."""
     d = r["data"] if r and r["ok"] and r["data"] else {}
     return [TATWEEL_FLAG] if d.get("retry") == "char_loop" and "ـ" in d.get("html", "") else []
+
+
+def band_dir_flags(r: dict | None) -> list[str]:
+    """The flag of a banded Gemini answer (prompt r3d) whose bands wrote different directions."""
+    d = r["data"] if r and r["ok"] and r["data"] else {}
+    odd = [k for k, x in enumerate(d.get("band_dirs") or [], 1) if x != d.get("want_dir")]
+    return [f"direction: Gemini's bands disagree (table {d['want_dir']}, band {', '.join(map(str, odd))} wrote "
+            f"the other way); check the column order of every row"] if odd else []
 
 
 def own_hint(rec: dict, t) -> str | None:
@@ -261,6 +272,7 @@ def main() -> None:
     ap.add_argument("batch")
     ap.add_argument("--no-qwen", action="store_true", help="same as --set qwen.enabled=false")
     ap.add_argument("--status", default="", help="only tables in this status")
+    ap.add_argument("--only", nargs="*", default=[], help="only these table ids")
     add_cfg_args(ap)
     a = ap.parse_args()
     cfg = load_cfg(a.batch, a.sets)
@@ -276,6 +288,8 @@ def main() -> None:
             continue
         if a.status and t["status"] != a.status:
             continue
+        if a.only and t["id"] not in a.only:
+            continue
         rec = json.loads(db.page(t["page"])["rec"])
         box, scale = json.loads(t["box"]), t["scale"]
         own = own_hint(rec, t)
@@ -287,7 +301,8 @@ def main() -> None:
                 rtl = g.get("dir") == "rtl" if own is not None else table_hint(rec, t["k"]) != "ltr"
                 src[name] = to_crop_boxes(g, box, scale, t["rotation"] or 0, rtl) if name == "pdfgrid" else g
         d = decide(t, rec, src, qwen_tried=db.get(t["id"], "qwen") is not None)
-        d["flags"] = d.get("flags", []) + retry_flags(db.get(t["id"], "gemini"))
+        gr = db.get(t["id"], "gemini")
+        d["flags"] = d.get("flags", []) + retry_flags(gr) + band_dir_flags(gr)
         if APPROX and d["status"] == "structured":
             size = json.loads(db.page(t["page"])["size"])
             w, h = (box[2] - box[0]) * scale, (box[3] - box[1]) * scale

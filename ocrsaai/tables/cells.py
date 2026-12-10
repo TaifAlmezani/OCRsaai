@@ -7,6 +7,8 @@ A cell is skipped when it is a number whose digits from Gemini match the digits 
 the cell (two independent sources), or when it is empty in both Gemini and the PDF. Every other cell is cut
 from the upright table crop (3 px margin, scaled up to 64 px high when smaller) and read once.
 Result: source "cells<V>" = {"r,c": text or null}.
+--only <table id> ... reads those tables again even when they were read before (their grid changed after a
+Gemini re-read); without it a table already read is skipped.
 """
 from __future__ import annotations
 
@@ -115,7 +117,7 @@ def cell_pieces(img, box, ccfg: dict) -> list:
     return out
 
 
-async def run(batch: str, voter: str, limit: int, ccfg: dict) -> None:
+async def run(batch: str, voter: str, limit: int, ccfg: dict, only: list[str] | None = None) -> None:
     from ocrsaai.voters.vllm_rec import VLLMRec
     cfg = yaml.safe_load(open(REPO / "config.yaml"))
     vcfg, vlm = cfg["voters"][voter], cfg["vlm"]
@@ -123,7 +125,8 @@ async def run(batch: str, voter: str, limit: int, ccfg: dict) -> None:
     await rec.wait_ready(vlm["server_wait_s"])
     db = DB(batch_dir(batch) / "tables.db")
     src = f"cells{voter}"
-    tables = [t for t in db.tables() if t["status"] in ("structured", "needs_review") and not db.done(t["id"], src)]
+    tables = [t for t in db.tables() if t["status"] in ("structured", "needs_review")
+              and (t["id"] in only if only else not db.done(t["id"], src))]
     if limit:
         tables = tables[:limit]
     log = logging.getLogger("cells")
@@ -160,11 +163,12 @@ def main() -> None:
     ap.add_argument("batch")
     ap.add_argument("--voter", required=True, choices=["A", "B"])
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--only", nargs="*", default=[], help="read these tables again, even when already read")
     add_cfg_args(ap)
     a = ap.parse_args()
     cfg = load_cfg(a.batch, a.sets)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    asyncio.run(run(a.batch, a.voter, a.limit, cfg["cells"]))
+    asyncio.run(run(a.batch, a.voter, a.limit, cfg["cells"], a.only))
 
 
 if __name__ == "__main__":

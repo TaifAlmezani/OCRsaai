@@ -1,7 +1,9 @@
 """Cell vote and checks: turns the structure, Gemini's text and the local readings into one grid per table with
 flags that tell the reviewer where to look, and accepts the tables that need no person.
 
-  python -m ocrsaai.tables.decide batch2 [--set decide.disagreement=review]
+  python -m ocrsaai.tables.decide batch2 [--only <table id> ...] [--set decide.disagreement=review]
+
+--only decides those tables alone and sends no random sample back (used after a re-read of some tables).
 
 Per cell: settled by Gemini + PDF digits (no GPU), or at least two of Gemini / Nuqta / AIN agree after the
 vote rules in config.yaml (tashkeel and punctuation strict). A cell nobody agrees on gets the
@@ -342,6 +344,7 @@ def pdf_number_rows(db: DB, t, g: dict, flags: list, layer: tuple | None = None,
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("batch")
+    ap.add_argument("--only", nargs="*", default=[], help="only these table ids; no random sample")
     add_cfg_args(ap)
     a = ap.parse_args()
     cfg = load_cfg(a.batch, a.sets)
@@ -350,7 +353,7 @@ def main() -> None:
     n, by = 0, Counter()
     auto_pages: dict[str, list] = {}
     for t in db.tables():
-        if t["status"] not in ("structured", "needs_review", "auto_ok"):
+        if t["status"] not in ("structured", "needs_review", "auto_ok") or (a.only and t["id"] not in a.only):
             continue
         d = decide_table(db, t, vcfg, cfg["decide"])
         db.put(t["id"], "decided", True, d)
@@ -367,7 +370,7 @@ def main() -> None:
     full = sorted(p["id"] for p in db.pages() if not json.loads(p["rec"]).get("reserve") and p["id"] in auto_pages
                   and all(r["status"] in ("auto_ok", "skipped", "not_table")
                           for r in db.c.execute("SELECT status FROM tables WHERE page=?", (p["id"],))))
-    sample = random.Random(rc["sample_seed"]).sample(full, min(rc["sample_pages"], len(full)))
+    sample = [] if a.only else random.Random(rc["sample_seed"]).sample(full, min(rc["sample_pages"], len(full)))
     for pid in sample:
         for tid in auto_pages[pid]:
             t = db.table(tid)
