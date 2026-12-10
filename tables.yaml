@@ -31,7 +31,12 @@
 #              "pdf" / "tsr" / "interpolated", box_words). Boxes of a grid that does not agree, and the table
 #              model's own boxes (stretched on the short side), are replaced; boxes of an agreeing PDF grid are
 #              kept. Nuqta and AIN may then only confirm Gemini in those cells (decide.py). Off for batch 1 and 2.
-# cells      Nuqta and AIN read cells the cheap sources did not settle. A cell taller than one text line is
+#            rule: "vote" (default; batch 1, 2 and the R3 batches before 10 Dec) or "r3v2" (T, 10 Dec): after the
+#              vote, the page check (pagecheck.py), PaddleOCR-VL (pocrvl.py) and the rule of r3_confirm.py say
+#              whether the machines confirm Gemini's grid; label_rest runs those steps only with r3v2.
+# cells      Nuqta and AIN read cells the cheap sources did not settle.
+#            run: false skips the step in label_rest (for r3v2 batches: T trusts Gemini's text, so the readers are
+#              not needed for acceptance; cells are then "gemini only" or settled by the PDF digits). A cell taller than one text line is
 #            cut into its lines and each line is read alone (AIN reads only the first line of a tall crop).
 # decide     How a cell and a table are settled.
 #            local_only_confirm: Nuqta and AIN may only confirm Gemini, never replace it, when the cell box
@@ -41,15 +46,27 @@
 #            accept: tables that need no person. all_agree = no flag at all; gemini_only_clean = only Gemini
 #              read some cells and nothing else is flagged (T's rule for batch 1); rule_settled = cells
 #              settled by the disagreement rule, no red flag.
+#            machine_confirmed (default false; r3v2 batches): a table whose structure r3_confirm.py confirmed and
+#              that has no red flag T's decision does not cover gets status machine_confirmed, no person needed
+#              (decide.py lists the red flags).
 #            pdf_number_rows: also check number cells against the PDF text layer row by row, with no grid
 #              (pdfnumbers.py; for tables whose ruled PDF grid is wrong). A cell left with one source becomes
 #              "gemini+pdf row" when digits and printed form match, gets a "form" flag (with the PDF form as a
 #              choice) when only the digits match, and a red "digits" flag when the digits differ. Off for batch 1
 #              and 2.
 # review     sample_pages: accepted pages a person still checks, picked at random.
+#            budget_pages (r3_queue.py, ./tables_r3.sh all queue): pages T reviews in total over all R3 data, a
+#              hard cap; chosen to cover every case once before any case gets a second page; reserved: slots kept
+#              for data not labelled yet; ports: each batch's review page, for the links of T's list. Outside T's
+#              pages nothing waits for a person: free repairs, then a Gemini re-read, else left out.
+# reread     r3_reread.py: Gemini re-reads with a hint; paid, only with --run, under max_usd and max_tables.
 # judge      Second check after review: a model compares the table image with the saved label on N random
 #            reviewed pages and lists cells it thinks are wrong; only those pages go back to review.
 # export     Where the batch goes; usage terms are per source.
+# r3_export  Per batch (config.yaml of the batch): machine_confirmed true delivers tables with status
+#            machine_confirmed (label_method model+machine_check, field machine_checks); machine_eval true lets them
+#            be eval rows without a person (T, 10 Dec; the request's 1.6 wants two people on eval rows);
+#            person_eval_one_check true lets a person-checked eval row out without a second person (open for T).
 # r3_collect Not a batch setting: the R3 batches that ./tables_r3.sh all collect gathers into one folder.
 
 pick:
@@ -111,6 +128,7 @@ qwen:
 structure:
   agree: 0.95
   approx_boxes: false
+  rule: vote
 
 cells:
   voters: [A, B]
@@ -118,6 +136,7 @@ cells:
   min_height: 64
   split_lines: true
   max_tokens: 256
+  run: true
 
 decide:
   local_only_confirm: true
@@ -127,10 +146,14 @@ decide:
     all_agree: true
     gemini_only_clean: true
     rule_settled: true
+    machine_confirmed: false
 
 review:
   sample_pages: 20
   sample_seed: 1
+  budget_pages: 30                # T's pages across all R3 data, a hard cap (r3_queue.py)
+  reserved: {r3c1: 4, photos: 3, pagetext: 2}   # slots kept for data not labelled yet
+  ports: {r3p1: 7871, r3b1: 7872, r3s1: 7873}   # review page of each batch, for the links of T's list
 
 judge:
   model: google/gemini-3.1-pro-preview
@@ -141,6 +164,15 @@ judge:
 
 export:
   repo: ""                       # set per batch, e.g. OCRData/tables_batch2 (upload only when T says so)
+
+reread:                          # Gemini re-read with a hint (r3_reread.py); paid, only with --run and T's go-ahead
+  max_usd: 0
+  max_tables: 0
+
+r3_export:
+  machine_confirmed: false
+  machine_eval: true
+  person_eval_one_check: false
 
 r3_collect:                      # ./tables_r3.sh all collect (ocrsaai/tables/r3_collect.py); read only, no upload
   batches: [r3p1, r3b1, r3s1]    # every R3 batch; add a new one here

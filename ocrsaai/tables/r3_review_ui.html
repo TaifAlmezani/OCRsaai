@@ -64,6 +64,8 @@ input[type=text] { width:100%; font:inherit; border:1px solid var(--rule); borde
 .job { border-radius:8px; padding:8px 12px; margin:8px 0; background:var(--bg); border:1px solid var(--rule); }
 .job.first { background:#e8efff; border-color:#b9c9f2; }
 .job.second { background:var(--second); border-color:#cdb8f5; }
+.job.machine { background:var(--ok); border-color:#a9d8b8; }
+.job.draft { background:#f1f1f1; border-color:#d0d0d0; }
 .dirbox { border:1px solid var(--rule); border-radius:8px; padding:8px 12px; display:grid; gap:6px; }
 .dirbox.need { border-color:#c99a00; background:#fffbea; }
 .dirbox.ok { border-color:#8cc5a2; background:var(--ok); }
@@ -183,12 +185,18 @@ function setLines(c, lines) {
 async function loadQueue(goto) {
   const q = await api("/api/queue");
   const all = q.pages, main = all.filter(p => !p.reserve), done = main.filter(p => p.done).length;
-  queue = location.search.includes("all") ? all : all.filter(p => !p.done);
+  const want = location.search;
+  queue = want.includes("all") ? all : want.includes("machine") ? all.filter(p => p.machine) :
+    want.includes("draft") ? all.filter(p => p.draft) : all.filter(p => !p.done);
   if (!queue.length) queue = all;
   $("progbar").style.width = (100 * done / Math.max(1, main.length)) + "%";
   $("progtext").textContent = `${q.user}: ${q.first} tables wait for a first check · ${q.second} wait for your second check` +
-    (q.reserve_first ? ` · ${q.reserve_first} on reserve pages` : "") + ` · ${done} of ${main.length} pages done`;
+    (q.reserve_first ? ` · ${q.reserve_first} on reserve pages` : "") + ` · ${done} of ${main.length} pages done` +
+    (q.machine ? ` · ${q.machine} machine-confirmed (?machine)` : "") + (q.draft ? ` · ${q.draft} drafts outside your queue (?draft)` : "");
+  const asked = new URLSearchParams(want).get("page");
+  if (asked && !queue.some(p => p.id === asked)) queue = all;
   if (goto !== undefined) qi = goto;
+  else if (asked && queue.some(p => p.id === asked)) qi = queue.findIndex(p => p.id === asked);
   else { const i = queue.findIndex(p => !p.done); qi = i < 0 ? 0 : i; }
   await loadPage();
 }
@@ -196,7 +204,8 @@ async function loadPage() {
   page = await api("/api/page/" + encodeURIComponent(queue[qi].id));
   page.tables.forEach(t => { t.dirOk = false; });
   ti = Math.max(0, page.tables.findIndex(t => t.job === "second"));
-  if (page.tables[ti].job !== "second") ti = Math.max(0, page.tables.findIndex(t => !isDone(t)));
+  if (page.tables[ti].job !== "second") ti = Math.max(0, page.tables.findIndex(t => t.job === "first"));
+  if (page.tables[ti].job !== "first" && page.tables[ti].job !== "second") ti = Math.max(0, page.tables.findIndex(t => !isDone(t)));
   $("pageinfo").textContent = `${qi + 1}/${queue.length} · ${page.id}${page.reserve ? " · reserve" : ""}`;
   $("reason").textContent = `${page.kind}: ${page.reason || ""}`;
   $("pageimg").src = "/img/page/" + encodeURIComponent(page.id);
@@ -229,7 +238,12 @@ function renderJob(t) {
   const split = `<span class="pill ${page.split === "eval" ? "eval" : ""}">${page.split}</span> <span class="meta">group: ${esc(page.group_name)}</span>`;
   const by = t.labeller ? `labelled by <b>${esc(t.labeller)}</b>` : "not labelled by a person yet";
   const txt = {
-    first: `<b>First check</b> · ${by}` + (t.status === "auto_ok" || (t.accepted_by && !t.labeller) ? ` · accepted by a rule or a model (${esc(t.accepted_by || t.status)}), which does not count in R3` : ""),
+    first: `<b>First check</b> · ${by}` + (t.status === "auto_ok" || (t.accepted_by && !t.labeller) ? ` · accepted by a rule or a model (${esc(t.accepted_by || t.status)}), which does not count in R3` : "") +
+      (t.queue && t.queue.kind === "audit" ? ` · <b>audit</b> of a machine-confirmed table: check it as if new` : "") +
+      (t.queue && t.queue.rank ? ` · T's page #${esc(t.queue.rank)}` : "") +
+      (t.queue && t.queue.why ? ` · ${esc(t.queue.why)}` : ""),
+    machine: `<b>Machine-confirmed</b> · ${esc(((t.machine || {}).checks || []).join("; "))} · not in your queue; Accept makes it a person-checked table`,
+    draft: `<b>Draft</b> · not on your pages; delivered only if a repair or a re-read confirms it` + (t.machine && !t.machine.confirmed ? ` · ${esc(t.machine.why || "")}` : ""),
     second: `<b>Second check</b> · ${by} · check every cell and the direction against the image`,
     wait: `<b>Accepted by you</b> · waits for a second check by someone else`,
     done: t.status === "skipped" || t.status === "not_table" ? `<b>Skipped</b> · ${esc(t.error || t.status)}` :
@@ -263,7 +277,7 @@ function renderFields(t) {
 function renderTable() {
   const t = cur();
   if (t.proposal === undefined) t.proposal = t.dir;
-  $("tabs").innerHTML = page.tables.map((x, i) => `<button class="${i === ti ? "cur" : ""}" data-i="${i}">Table ${i + 1} ${x.job === "second" ? "· 2nd" : x.job === "first" ? "" : x.status === "skipped" || x.status === "not_table" ? "–" : "✓"}</button>`).join("");
+  $("tabs").innerHTML = page.tables.map((x, i) => `<button class="${i === ti ? "cur" : ""}" data-i="${i}">Table ${i + 1} ${x.job === "second" ? "· 2nd" : x.job === "first" ? "" : x.job === "machine" ? "· M" : x.job === "draft" ? "· draft" : x.status === "skipped" || x.status === "not_table" ? "–" : "✓"}</button>`).join("");
   $("tabs").querySelectorAll("button").forEach(b => b.onclick = () => { ti = +b.dataset.i; renderTable(); });
   $("cropimg").src = "/img/table/" + encodeURIComponent(t.id);
   $("problems").textContent = "";

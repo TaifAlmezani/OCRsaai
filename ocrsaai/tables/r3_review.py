@@ -26,6 +26,17 @@ Two jobs, chosen per table from its state and the signed-in person:
 The split is read from the registry without adding to it (record=False); the draw gives the same side the export
 will record.
 
+Machine-confirmed tables and T's review queue (structure rule r3v2, T's decisions of 10 Dec 2026; nothing changes
+for a batch without them): a table with status machine_confirmed (decide.py) has the job "machine": it needs no
+person and is not in the queue, but the filter ?machine lists the pages that hold one, and Accept still works on it
+(it then becomes a person-checked table). When ./tables_r3.sh all queue --write has built T's queue (r3_queue.py:
+result "queue" per queued table, and a row of source "queue" with table id "*" for the batch), a table that is in it
+is a first check (an audit of a machine-confirmed table among them), and a table that waits for a first check but is
+not in it is a "draft": not on T's pages, delivered only when a free repair or a Gemini re-read confirms it, listed
+under ?draft. The queue lists the pages in the order of their best queue rank, then as before; the first-check line
+shows the page's place in T's list and why it is there; ?page=<page id> opens that page. A batch whose database has
+no "queue" row behaves exactly as before.
+
 Autosave keeps the grid in tables.final with final.edited_by and final.edited_ts; only Accept sets final.by.
 Accept or Confirm also needs the direction confirmed by the person (dir_confirmed in the request; the page asks
 for it on every table, both jobs) and r3_format.from_html(r3_format.to_html(grid)) with no problems, else 422
@@ -73,12 +84,16 @@ def person_done(status: str, final: dict | None, people: dict) -> bool:
     return status == "reviewed" and bool(final) and str(final.get("by") or "") in people
 
 
-def job_of(status: str, final: dict | None, split: str, user: str, people: dict) -> str:
-    """first, second, wait (eval, accepted by this person, waits for someone else) or done."""
+def job_of(status: str, final: dict | None, split: str, user: str, people: dict, queued: bool | None = None) -> str:
+    """first, second, wait (eval, accepted by this person, waits for someone else), done, machine (machine-confirmed,
+    not queued) or draft (not in T's queue). queued: None when the batch has no review queue, else whether this table
+    is in it."""
     if status in ("skipped", "not_table"):
         return "done"
     if not person_done(status, final, people):
-        return "first"
+        if status == "machine_confirmed" and not queued:
+            return "machine"
+        return "draft" if queued is False else "first"
     if final.get("checked_by") or split != "eval":
         return "done"
     return "wait" if final["by"] == user else "second"
@@ -214,6 +229,13 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
                     out.append(note)
         return out
 
+    def queue_of() -> dict | None:
+        """{table id: queue entry} of T's review queue, or None when this batch has none."""
+        rows = list(db.c.execute("SELECT tbl, data FROM results WHERE source='queue'"))
+        if not rows:
+            return None
+        return {r["tbl"]: json.loads(r["data"] or "{}") for r in rows if r["tbl"] != "*"}
+
     def page_view(pid: str, user: str) -> dict:
         p = db.page(pid)
         if not p:
@@ -222,6 +244,7 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
         size = json.loads(p["size"] or "null") or [0, 0]
         g_id, g_name, split = group(pid, rec)
         people = r3_export.read_people(people_file)
+        q = queue_of()
         tabs = []
         for t in db.c.execute("SELECT * FROM tables WHERE page=? ORDER BY k", (pid,)):
             d = (db.get(t["id"], "decided") or {}).get("data") or {}
@@ -233,7 +256,9 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
                          "dir": (grid or {}).get("dir", "ltr"), "dir_reasons": dir_reasons(t["id"]),
                          "dir_hint": (rec.get("table_dirs") or {}).get(str(t["k"])),
                          "dir_why": (rec.get("table_dir_why") or {}).get(str(t["k"])) or [],
-                         "job": job_of(t["status"], final, split, user, people),
+                         "job": job_of(t["status"], final, split, user, people,
+                                       None if q is None else t["id"] in q),
+                         "queue": (q or {}).get(t["id"]), "machine": d.get("machine"),
                          "labeller": final["by"] if person_done("reviewed", final, people) else None,
                          "accepted_by": (final or {}).get("by"), "edited_by": (final or {}).get("edited_by"),
                          "checked_by": (final or {}).get("checked_by")})
@@ -248,14 +273,18 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
 
     @app.get("/api/queue")
     def queue(user: str = Depends(who)):
-        pages, first, second, reserve_first = [], 0, 0, 0
+        pages, first, second, reserve_first, machine, draft = [], 0, 0, 0, 0, 0
         people = r3_export.read_people(people_file)
+        q = queue_of()
         for p in db.pages():
             rec = json.loads(p["rec"])
             split = group(p["id"], rec)[2]
             ts = list(db.c.execute("SELECT id, status, flags, final FROM tables WHERE page=?", (p["id"],)))
-            jobs = [job_of(t["status"], json.loads(t["final"]) if t["final"] else None, split, user, people)
-                    for t in ts]
+            jobs = [job_of(t["status"], json.loads(t["final"]) if t["final"] else None, split, user, people,
+                           None if q is None else t["id"] in q) for t in ts]
+            ranks = [q[t["id"]].get("rank") for t in ts if q and t["id"] in q and q[t["id"]].get("rank") is not None]
+            machine += jobs.count("machine")
+            draft += jobs.count("draft")
             nf, ns = jobs.count("first"), jobs.count("second")
             n_flags = sum(len([f for f in norm_flags(t["flags"])
                                if f.get("kind") not in ("check", "rule", "gemini_only")])
@@ -269,9 +298,12 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
             done = p["status"] == "skipped" or not (nf or ns)
             pages.append({"id": p["id"], "kind": rec.get("kind"), "reserve": reserve, "tables": len(ts),
                           "first": nf, "second": ns, "flags": n_flags, "done": done, "status": p["status"],
-                          "split": split})
-        pages.sort(key=lambda r: (r["done"], not r["second"], r["reserve"], r["flags"], r["id"]))
-        return {"user": user, "first": first, "second": second, "reserve_first": reserve_first, "pages": pages}
+                          "split": split, "machine": jobs.count("machine"), "draft": jobs.count("draft"),
+                          "rank": min(ranks) if ranks else None})
+        pages.sort(key=lambda r: (r["done"], not r["second"], r["rank"] is None, r["rank"] or 0, r["reserve"],
+                                  r["flags"], r["id"]))
+        return {"user": user, "first": first, "second": second, "reserve_first": reserve_first, "pages": pages,
+                "machine": machine, "draft": draft, "queue": q is not None}
 
     @app.get("/api/page/{pid}")
     def page(pid: str, user: str = Depends(who)):
@@ -319,7 +351,8 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
         p = db.page(t["page"])
         split = group(t["page"], json.loads(p["rec"]))[2]
         people = r3_export.read_people(people_file)
-        job = job_of(t["status"], old, split, user, people)
+        q = queue_of()
+        job = job_of(t["status"], old, split, user, people, None if q is None else tid in q)
         g = body.get("grid")
         if g is not None:
             g = {k: v for k, v in g.items() if k not in KEPT}
@@ -363,7 +396,8 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
         if action == "skip":
             kw["error"] = f"skipped by {user}: {body.get('reason', '')}"
         db.set_table(tid, **kw)
-        return {"ok": True, "status": kw["status"], "job": job_of(kw["status"], g or old, split, user, people)}
+        return {"ok": True, "status": kw["status"], "job": job_of(kw["status"], g or old, split, user, people,
+                                                                   None if q is None else tid in q)}
 
     @app.post("/api/page/{pid}")
     async def save_page(pid: str, request: Request, user: str = Depends(who)):
