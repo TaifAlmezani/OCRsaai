@@ -104,6 +104,9 @@ def full_page(db: DB, batch: str, pid: str) -> dict:
                     blocks.append({"kind": "figure", "text": name.lower()})
             elif not s:
                 flush()
+            elif s.startswith("<img"):
+                flush()
+                blocks.append({"kind": "figure", "text": "figure"})
             else:
                 para.append(r3_format.deliver_text(line.rstrip()))
         flush()
