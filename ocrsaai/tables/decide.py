@@ -46,7 +46,9 @@ Also only with decide.pdf_number_rows (R3 batches):
 decide.accept.machine_confirmed (default false; R3 batches with structure.rule r3v2, T's decision of 10 Dec 2026):
 a table becomes status machine_confirmed (no person needed, final stays empty; the export takes the decided grid) when
 r3_confirm.py confirmed its structure (result "confirm") and nothing in machine_blockers holds: a cell whose digits
-differ from the PDF number ("digits" flag, by slot or in its row), a totals row that does not add up ("total"), the
+differ from the PDF number ("digits" flag, by slot or in its row), a totals row that does not add up ("total";
+it does not block when every number cell of the table equals the PDF number of its place, since the label then is
+what the page prints and the printed total is the source's own, T's decision of 10 Dec 2026), the
 PDF row check finding missing, extra, mixed or mirrored rows (its "rows:" and "columns:" flags), a character-loop
 retry of Gemini (result field retry "char_loop" or a "gemini_charloop" result), a Gemini answer cut at the token cap
 (finish "length"), a "not a table" answer, an unreadable-cell mark in a cell ([غير مقروء], [unreadable] or
@@ -260,13 +262,22 @@ def decide_table(db: DB, t, vcfg: dict, dcfg: dict, s: dict | None = None) -> di
 UNREADABLE = re.compile(r"\[(?:غير مقروء|unreadable|illegible)\]", re.I)
 
 
+def numbers_as_printed(g: dict) -> bool:
+    """True when the table has number cells and every one of them equals the PDF number of its place."""
+    nums = [c for c in g["cells"] if (c.get("text") or "").strip() and any(ch.isdigit() for ch in c["text"])
+            and NUMERIC.match(c["text"])]
+    return bool(nums) and all(
+        (c.get("pdf_row") or {}).get("verdict") in ("match", "digits_match") or
+        (c.get("how") or "").startswith("gemini+pdf") for c in nums)
+
+
 def machine_blockers(db: DB, t, g: dict, flags: list) -> list[str]:
     """The red flags that keep a structure-confirmed table from machine_confirmed (see the module doc)."""
     out = []
     kinds = Counter(f.get("kind") for f in flags)
     if kinds["digits"]:
         out.append(f"{kinds['digits']} cells whose digits differ from the PDF number")
-    if kinds["total"]:
+    if kinds["total"] and not numbers_as_printed(g):
         out.append(f"{kinds['total']} totals that do not add up")
     rows = [f["note"] for f in flags if f.get("kind") == "structure" and f.get("note", "").startswith(("rows:",
                                                                                                         "columns:"))]
