@@ -62,12 +62,19 @@ id, "box": page pixels}, "FIGURE 1": {"box": page pixels, "box1000": [x0, y0, x1
 "not_table:<id>"}}), warnings (JSON list), finish, max_tokens, prompt_tokens, completion_tokens, usd, seconds, usage
 (JSON), model, effort, updated. draft(db, page) gives the latest good row of the current prompt.
 
+Text a person saved, table pagetext_final in tables.db (new; made by the first save, so a database without it reads
+as "nothing saved"; the pagetext rows are never changed): one row per page with markdown (the text outside the
+tables, with the same [[TABLE n]] and [[FIGURE n]] marks as the draft it was edited from), prompt and attempt of that
+draft, by (the person's name), ts, and history (JSON list of the earlier saves, {markdown, by, ts}). save_text checks
+the text with validate (every mark of the draft once and alone on its line, no table, no other HTML, figure tags of
+the pattern, no character loop, no 4 equal lines) and stores it only when nothing fails; saved_text gives the row.
+
 join(markdown, marks, grids) writes the page as delivered: each [[TABLE n]] line becomes
 r3_format.to_html(r3_format.delivered(grid)), each [[FIGURE n]] line the figure tag of its box1000; every other line
 gets r3_format.deliver_text (tatweel next to a letter dropped, percent number first; figure tags kept as they
 are); blocks are set apart by one blank line, runs of blank lines become one. A table mark without a grid raises
-ValueError. page_markdown(db, page) does this with the final grids the review page saved (tables.final), or with
-the Gemini grids when drafts=True.
+ValueError. page_markdown(db, page) does this with the text a person saved when there is one, else the draft, and the
+final grids the review page saved (tables.final), or with the Gemini grids when drafts=True.
 """
 from __future__ import annotations
 
@@ -129,6 +136,10 @@ CREATE TABLE IF NOT EXISTS pagetext (page TEXT, prompt TEXT, attempt INTEGER, ok
   completion_tokens INTEGER, usd REAL DEFAULT 0, seconds REAL, usage TEXT, model TEXT, effort TEXT, updated REAL,
   PRIMARY KEY (page, prompt, attempt));
 """
+FINAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pagetext_final (page TEXT PRIMARY KEY, markdown TEXT, prompt TEXT, attempt INTEGER,
+  by TEXT, ts REAL, history TEXT);
+"""
 
 
 def settings(cfg: dict) -> dict:
@@ -157,6 +168,35 @@ def draft(db: DB, page: str, prompt: str = DEFAULTS["prompt_version"]) -> dict |
     r = good[-1]
     return {"markdown": r["markdown"], "marks": json.loads(r["marks"]), "warnings": json.loads(r["warnings"] or "[]"),
             "attempt": r["attempt"]}
+
+
+def saved_text(db: DB, page: str) -> dict | None:
+    """The text a person saved for a page: {markdown, prompt, attempt, by, ts}, else None."""
+    if not db.c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pagetext_final'").fetchone():
+        return None
+    r = db.c.execute("SELECT * FROM pagetext_final WHERE page=?", (page,)).fetchone()
+    return {k: r[k] for k in ("markdown", "prompt", "attempt", "by", "ts")} if r else None
+
+
+def save_text(db: DB, page: str, markdown: str, by: str, prompt: str = DEFAULTS["prompt_version"],
+              char_loop_run: int = DEFAULTS["char_loop_run"]) -> list[str]:
+    """Stores a person's page text when it passes the checks; returns the failed checks (empty when saved)."""
+    d = draft(db, page, prompt)
+    if not d:
+        return [f"{page} has no good page-text draft"]
+    md, bad, _ = validate(markdown, None, d["marks"], char_loop_run)
+    if bad:
+        return bad
+    old = saved_text(db, page)
+    history = []
+    if old:
+        r = db.c.execute("SELECT history FROM pagetext_final WHERE page=?", (page,)).fetchone()
+        history = json.loads(r["history"] or "[]") + [{k: old[k] for k in ("markdown", "by", "ts")}]
+    db.c.executescript(FINAL_SCHEMA)
+    db.c.execute("INSERT OR REPLACE INTO pagetext_final VALUES (?,?,?,?,?,?,?)",
+                 (page, md, prompt, d["attempt"], by, time.time(), json.dumps(history, ensure_ascii=False)))
+    db.c.commit()
+    return []
 
 
 def spent(db: DB) -> float:
@@ -594,6 +634,7 @@ def page_markdown(db: DB, page: str, drafts: bool = False, prompt: str = DEFAULT
     d = draft(db, page, prompt)
     if not d:
         raise ValueError(f"{page} has no good page-text draft")
+    s = saved_text(db, page)
     grids = {}
     for name, m in d["marks"].items():
         if not name.startswith("TABLE "):
@@ -604,7 +645,7 @@ def page_markdown(db: DB, page: str, drafts: bool = False, prompt: str = DEFAULT
             r = db.get(m["table"], "gemini")
             g = (r["data"] or {}).get("grid") if r and r["ok"] else None
         grids[name] = g
-    return join(d["markdown"], d["marks"], grids)
+    return join(s["markdown"] if s else d["markdown"], d["marks"], grids)
 
 
 def main() -> None:

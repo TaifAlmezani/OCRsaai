@@ -50,6 +50,15 @@ folder from the databases; with no change in them every file is the same but the
                          machine_checks; they reach final/ only when the batch's r3_export.machine_confirmed allows
                          it, and are counted apart from the person-checked tables everywhere (manifest: machine-
                          confirmed, machine-confirmed in final; the audit result of r3_queue.audit_result).
+  Full pages (r3_pagerow.py; when r3_export.rows is page in every batch, or with --rows page): final/ is the page-row
+                         export and its check; draft/r3_pages.jsonl has one row per page: the page row as
+                         r3_pagerow.build_page writes it (with the labels the review page shows for tables no one has
+                         approved, so its label_method parts say "model" there; row null when the text cannot be
+                         written), plus batch, page, delivered (true when final/ has it) and reasons (why it is held
+                         back, empty when delivered); its image is the page in draft/pages. draft/r3_draft.jsonl and
+                         reviews/ stay one row per table. The manifest then also counts per batch the pages, the
+                         pages delivered, the tables in them (machine-confirmed apart) and the pages held back by
+                         first reason.
   manifest.json, MANIFEST.md     per batch: tables, with a machine label, checked by a person, edited but not saved,
                          delivered in final, left out of final by reason, spend (sum of results.usd, by result
                          source); over all draft rows: counts by source, direction, split and checked; the licence of
@@ -209,6 +218,28 @@ def collect_batch(batch: str, copy: Path, out: Path, people: dict) -> dict:
     return {"drafts": drafts, "reviews": reviews, "no_label": no_label, "counts": dict(n), "spend": spend}
 
 
+def draft_pages(batch: str, copy: Path, out: Path, people: dict, exported: set[str]) -> list[dict]:
+    """One draft row per page of a batch (see the doc); copies the page images to draft/pages."""
+    from .r3_pagerow import build_page
+    bset = r3_export.batch_settings(batch)
+    db = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    rows = []
+    for prow in db.execute("SELECT * FROM pages ORDER BY id").fetchall():
+        res = build_page(db, prow, people, bset)
+        row = res["row"]
+        ids = ["R3_" + d["table"] for d in (row or {}).get("table_details") or []]
+        if row is not None:
+            row = {**row, "image": f"pages/{prow['id']}.png"}
+            dst = out / "draft" / row["image"]
+            if not dst.exists():
+                shutil.copyfile(common.local(prow["image"]), dst)
+        rows.append({"batch": batch, "page": prow["id"], "delivered": not res["reasons"] and bool(ids) and
+                     all(i in exported for i in ids), "reasons": res["reasons"], "row": row})
+    db.close()
+    return rows
+
+
 def write_jsonl(path: Path, rows) -> None:
     with open(path, "w", encoding="utf-8") as f:
         for r in rows:
@@ -247,9 +278,17 @@ def manifest_md(m: dict) -> str:
                    f"{c.get('checked by a person', 0)} | {c.get('machine-confirmed', 0)} | "
                    f"{c.get('edited, not saved by a person', 0)} | {s['in_final']} | {s.get('machine_in_final', 0)} | "
                    f"{sum(s['spend'].values()):.2f} |")
+    if m.get("rows") == "page":
+        out += ["", "Final has one row per page (doc_type table_page).", "",
+                "| Batch | Pages | Pages delivered | Tables delivered | of them machine-confirmed |",
+                "|---|---:|---:|---:|---:|"]
+        for b, c in (m["final"].get("per_batch") or {}).items():
+            out.append(f"| {b} | {c.get('pages', 0)} | {c.get('pages delivered', 0)} | {c.get('tables delivered', 0)} "
+                       f"| {c.get('machine tables delivered', 0)} |")
     out += ["", f"Final: {m['final']['exported']} rows (train {m['final']['by_split'].get('train', 0)}, eval "
             f"{m['final']['by_split'].get('eval', 0)}); checker exit code {m['final']['check_exit']} "
-            "(0 = every row passes). Left out of final:", ""]
+            "(0 = every row passes). " + ("Pages held back (first reason):" if m.get("rows") == "page" else
+                                          "Left out of final:"), ""]
     out += [f"- {k}: {v}" for k, v in m["final"]["left"].items()] or ["- none"]
     a = m.get("audit") or {}
     if a.get("audit_tables"):
@@ -275,10 +314,17 @@ def main(argv: list[str] | None = None) -> dict:
     ap.add_argument("--out", default=None)
     ap.add_argument("--people", default=None)
     ap.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for a locked batch database")
+    ap.add_argument("--rows", choices=["table", "page"], default=None,
+                    help="final/ with one row per table or per page (default: the batches' r3_export.rows)")
     a = ap.parse_args(argv)
     batches = list(dict.fromkeys(a.batches or st.get("batches") or []))
     if not batches:
         raise SystemExit("no batches: set r3_collect.batches in tables.yaml or pass --batches")
+    if a.rows is None:
+        modes = {r3_export.batch_settings(b)["rows"] for b in batches}
+        if len(modes) > 1:
+            raise SystemExit(f"the batches set different r3_export.rows ({sorted(modes)}); pass --rows")
+        a.rows = modes.pop()
     out = Path(a.out) if a.out else common.DATA / (st.get("out") or "tables/r3/collected")
     people_file = Path(a.people or r3_export.PEOPLE)
     people = r3_export.read_people(people_file)
@@ -303,18 +349,23 @@ def main(argv: list[str] | None = None) -> dict:
         old_versions = replaced(out, reviews)
         write_jsonl(tmp / "reviews" / "replaced.jsonl", old_versions)
         with contextlib.redirect_stdout(io.StringIO()):
-            fin = r3_export.main(["--batches", *batches, "--out", str(tmp / "final"), "--people", str(people_file)],
-                                 db_paths=copies)
+            fin = r3_export.main(["--batches", *batches, "--out", str(tmp / "final"), "--people", str(people_file),
+                                  "--rows", a.rows], db_paths=copies)
         chk = subprocess.run([sys.executable, "-m", "ocrsaai.tables.r3_check", str(tmp / "final")],
                              cwd=common.REPO, capture_output=True, text=True)
         if not (tmp / "final" / "check_report.md").exists():
             raise SystemExit(f"collect stopped: the checker did not run on final/: {chk.stderr[-2000:]}")
         rep = tmp / "final" / "check_report.md"
         rep.write_text(rep.read_text().replace(str(tmp / "final"), str(out / "final"), 1))
-        exported = {r["id"] for r in read_jsonl(tmp / "final" / "r3_tables.jsonl")}
+        final_rows = read_jsonl(tmp / "final" / "r3_tables.jsonl")
+        exported = {r["id"] for r in final_rows}
+        if a.rows == "page":
+            exported = {"R3_" + d["table"] for r in final_rows for d in r.get("table_details") or []}
+            write_jsonl(tmp / "draft" / "r3_pages.jsonl",
+                        [x for b in batches for x in draft_pages(b, copies[b], tmp, people, exported)])
         sources = sorted({r["group"].split(":")[0] for r in drafts})
         m = {"built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "commit": commit(),
-             "batches": batches, "people_file": str(people_file), "out": str(out),
+             "batches": batches, "people_file": str(people_file), "out": str(out), "rows": a.rows,
              "per_batch": {b: {"counts": per[b]["counts"], "spend": per[b]["spend"],
                                "in_final": sum(1 for r in per[b]["drafts"] if r["id"] in exported),
                                "machine_in_final": sum(1 for r in per[b]["drafts"] if r["id"] in exported

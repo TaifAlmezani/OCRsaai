@@ -170,6 +170,7 @@ reread:                          # Gemini re-read with a hint (r3_reread.py); pa
   max_tables: 0
 
 r3_export:
+  rows: table                    # table: one row per table crop; page: one row per full page (r3_pagerow.py)
   machine_confirmed: false
   machine_eval: true
   person_eval_one_check: false
