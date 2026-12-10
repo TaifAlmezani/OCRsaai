@@ -55,7 +55,12 @@ near-duplicate and split checks compare tables one by one across rows (a table o
 <row id>#<n>); two tables of the same row are not compared with each other. The same-image check stays per row;
 the dHash check is per table on page rows, on the table cut from the page image at its table_details box_in_page (a
 dHash of a whole page sees mostly the page template: on the real batches it matched different GASTAT pages of one
-layout).
+layout). Two tables of page rows whose crops look alike are the same table only when their numbers repeat too (T, 10
+Dec: tables of one template with other numbers are not repeats): repeat_share, the longest run of equal number cells
+in reading order (digits compared, not necessarily next to each other) over the larger table's number cells, must be
+at least REPEAT_SHARE (0.5); a table with fewer than 4 number cells is compared on its non-empty cell texts the same
+way. On the real batches (10 Dec, 188 tables) look-alike pairs of other numbers share at most 43% and true repeats
+94% or more. Pairs left out this way are counted in the report. Table-crop rows keep the image rule alone.
 
 Prints the report, writes <dir>/check_report.md, exits 1 when any row fails.
 """
@@ -81,6 +86,8 @@ METHODS = {"person", "pdf_text_layer+person_order", "renderer", "model+person"}
 CAPTURES = {"digital", "scan", "phone_photo"}
 FIGURE = re.compile(r'<img src="images/bbox_(\d+)_(\d+)_(\d+)_(\d+)\.jpg" />')
 PAGE = "table_page"
+REPEAT_SHARE = 0.5
+MIN_NUMBER_CELLS = 4
 QUOTA = {"total": (800, 2000), "ltr": (320, 800), "eval": (200, 500), "spans": (240, 600), "styled": (150, 500)}
 
 
@@ -258,8 +265,38 @@ def label_pairs(text: str) -> set[str]:
     return number_pairs(number_rows(list(rows.values())))
 
 
+def lcs_len(a: list, b: list) -> int:
+    prev = [0] * (len(b) + 1)
+    for x in a:
+        cur = [0]
+        for j, y in enumerate(b):
+            cur.append(prev[j] + 1 if x == y else max(prev[j + 1], cur[j]))
+        prev = cur
+    return prev[-1]
+
+
+def cell_items(text: str) -> tuple[list[str], list[str]]:
+    """The number cells of a table label (digits of each, Latin) and its non-empty cell texts (normalised), both in
+    reading order (row by row, columns in order)."""
+    from .pdftext import NUM, digits_key
+    cells = sorted(r3_format.from_html(text or "")["cells"], key=lambda c: (c["r"], c["c"]))
+    nums = [digits_key(c["text"]) for c in cells if NUM.search(c.get("text") or "") and digits_key(c["text"])]
+    words = [" ".join(str(c.get("text") or "").split()) for c in cells if str(c.get("text") or "").strip()]
+    return nums, words
+
+
+def repeat_share(a: str, b: str) -> float:
+    """How much of two table labels repeats: the longest run of equal number cells in reading order (not
+    necessarily next to each other) over the larger table's number cells; with fewer than MIN_NUMBER_CELLS number
+    cells in either table, the same over their non-empty cell texts."""
+    (na, wa), (nb, wb) = cell_items(a), cell_items(b)
+    x, y = (na, nb) if min(len(na), len(nb)) >= MIN_NUMBER_CELLS else (wa, wb)
+    return lcs_len(x, y) / max(len(x), len(y)) if x and y else 0.0
+
+
 def twins(rows: list[dict], dh: dict, near_share: float | None = DEFAULTS["near_share"],
-          owner: dict | None = None, image_sides: dict | None = None) -> tuple[list[tuple[str, str, str]], list[str]]:
+          owner: dict | None = None, image_sides: dict | None = None, alike: list | None = None
+          ) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Pairs of rows that hold the same table: (id, other id, how) for pairs on different sides of the split, and
     warnings for pairs on the same side. rows may be one entry per table (owner: entry id -> row id; two entries of
     one row are not compared); dh is keyed like rows, or by row id with image_sides giving those rows' sides. Copies
@@ -292,10 +329,19 @@ def twins(rows: list[dict], dh: dict, near_share: float | None = DEFAULTS["near_
                         pairs.add((other, rid, f"most of the numbers ({share:.0%} of the number pairs)"))
                 near.add(mine, rid, None)
     keys = sorted(dh)
+    texts = {str(r.get("id")): r.get("text") for r in rows}
     for i, x in enumerate(keys):
         for y in keys[i + 1:]:
             if bin(dh[x] ^ dh[y]).count("1") <= 4:
-                pairs.add((x, y, "images that look alike (dHash)"))
+                if x in owner and y in owner and owner[x] != owner[y]:
+                    share = repeat_share(texts.get(x), texts.get(y))
+                    if share < REPEAT_SHARE:
+                        if alike is not None:
+                            alike.append((x, y, share))
+                        continue
+                    pairs.add((x, y, f"images that look alike (dHash) and {share:.0%} of the number cells repeat"))
+                else:
+                    pairs.add((x, y, "images that look alike (dHash)"))
     fam = {str(r.get("id")): f"{r['page_image']}|{json.dumps(r['table_box_in_page'])}"
            if r.get("page_image") and r.get("table_box_in_page") is not None
            else str(r.get("augmented_from") or r.get("id")) for r in rows}
@@ -397,7 +443,8 @@ def main() -> None:
                 per_table.append({"id": tid, "text": m.group(0), "split": r.get("split")})
         else:
             per_table.append(r)
-    bad, warn = twins(per_table, dh, a.near_share, owner, {str(r.get("id")): r.get("split") for r in rows})
+    alike: list = []
+    bad, warn = twins(per_table, dh, a.near_share, owner, {str(r.get("id")): r.get("split") for r in rows}, alike)
     for x, y, how in bad:
         fails[owner.get(x, x)].append(f"{how} as {y}, which is on the other side of the split")
         fails[owner.get(y, y)].append(f"{how} as {x}, which is on the other side of the split")
@@ -467,6 +514,12 @@ def main() -> None:
             rep.append(f"| {name} | {sp['train']} | {sp['eval']} | {len(us)} |")
         txt = Counter((r.get("label_parts") or {}).get("page_text") for r in pages)
         rep += ["", f"Page text: saved by a person on {txt['model+person']} pages, Gemini only on {txt['model']}.", ""]
+    if alike:
+        cross = sum(1 for x, y, _ in alike if by_id.get(owner.get(x), {}).get("split") !=
+                    by_id.get(owner.get(y), {}).get("split"))
+        rep += [f"Tables of page rows whose images look alike (dHash) but whose number cells do not repeat (under "
+                f"{REPEAT_SHARE:.0%} in order), so not counted as the same table: {len(alike)} pairs, {cross} of "
+                f"them across the split; highest share {max(s for _, _, s in alike):.0%}.", ""]
     if aug:
         rep += [f"Augmented rows: {len(aug)} (copies of {len({r.get('augmented_from') for r in aug})} source rows; "
                 f"capture {', '.join(f'{k} {v}' for k, v in Counter(r.get('capture') for r in aug).items())}). "

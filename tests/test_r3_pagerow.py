@@ -105,7 +105,8 @@ def html(g):
 
 
 def set_rows(d, **kw):
-    (d / "tables" / "b" / "config.yaml").write_text(json.dumps({"r3_export": {"rows": "page", **kw}}))
+    (d / "tables" / "b" / "config.yaml").write_text(json.dumps({"r3_export": {"rows": "page", "page_text_check": False,
+                                                                             **kw}}))
 
 
 def test_one_table_page_row_with_a_saved_page_text(data, tmp_path, monkeypatch):
@@ -324,3 +325,144 @@ def test_collect_in_page_mode_keeps_a_draft_row_per_page(data):
     assert m["per_batch"]["b"]["in_final"] == 1
     md = (data / "coll" / "MANIFEST.md").read_text()
     assert "| b | 2 | 1 | 1 | 0 |" in md and "a table: not finished (status needs_review): 1" in md
+
+
+def test_caption_dropped_when_the_line_above_is_the_same_title(data, tmp_path, monkeypatch):
+    g = {**grid("rtl", "المنطقة", "5"), "caption": "جدول ١: السكان بالمنطقة"}
+    h = {**grid("rtl", "المنطقة", "6"), "caption": "جدول ٢: السكان Table 2: Population"}
+    k = {**grid("rtl", "المنطقة", "7"), "caption": "جدول ٣: المساكن"}
+    md = ("# جدول ١: السـكان بالمنطقةِ\n\n[[TABLE 1]]\n\nTable 2: Population\n\nجدول ٢: السكان\n\n[[TABLE 2]]\n\n"
+          "جدول 3: المساكن\n\n[[TABLE 3]]")
+    add_page(data, "b", "PC", [("reviewed", person(g), g), ("reviewed", person(h), h), ("reviewed", person(k), k)],
+             md)
+    set_rows(data)
+    out, m, rows = export(data, tmp_path)
+    row = rows["R3_PC"]
+    tables = [b for b in row["text"].split("\n\n") if b.startswith("<table")]
+    assert "<caption>" not in tables[0] and "<caption>" not in tables[1]
+    assert "<caption>جدول ٣: المساكن</caption>" in tables[2]
+    assert "جدول ١: السكان بالمنطقة" in row["text"] and "Table 2: Population" in row["text"]
+    assert [x["caption_dropped"] for x in row["table_details"]] == [True, True, False]
+    assert m["captions_dropped"] == 2 and "Captions dropped as the same text as the line printed above the " \
+        "table: 2" in (out / "export_report.md").read_text()
+    code, rep = check(out, monkeypatch)
+    assert code == 0, rep
+
+
+def words_line(texts, top, x_right=780):
+    """PDF words of one printed line, laid out right to left from x_right, each as given."""
+    out, x = [], x_right
+    for t in texts:
+        out.append({"text": t, "x0": x - 60, "x1": x, "top": top, "bottom": top + 20})
+        x -= 70
+    return out
+
+
+ST = {"page_text_check": True, "page_text_min_found": 0.5, "page_text_unsettled": "hold"}
+MARKS = {"size": [W, H], "TABLE 1": {"table": "t", "box": [50, 400, 750, 600]}}
+
+
+def test_page_text_check_corrects_from_the_layer_and_holds_what_it_cannot_settle():
+    from ocrsaai.tables import r3_textcheck as tc
+    md = "نشرة احصاءات الخدمات 2023م\n\n[[TABLE 1]]\n\nبيانات اولية للمنشأة"
+    words = words_line(["ةرشن", "تاءاصحإ", "تامدخلا", "م٢٠٢٣"], 100) + \
+        words_line(["تانايب", "ةيلوأ", "ةآشنملل"], 700) + words_line(["نكاسملا", "12"], 450)
+    r = tc.check(md, MARKS, words, "", ST)
+    assert r["reasons"] == [] and r["record"]["direction"] == "back to front"
+    assert r["markdown"] == "نشرة إحصاءات الخدمات ٢٠٢٣م\n\n[[TABLE 1]]\n\nبيانات أولية للمنشآة"
+    whats = [w for c in r["record"]["corrected"] for w in c["what"]]
+    assert whats == ["hamza: احصاءات -> إحصاءات", "digits: Arabic-Indic in the PDF: 2023 -> ٢٠٢٣",
+                     "hamza: اولية -> أولية", "hamza: للمنشأة -> للمنشآة"]
+    assert r["record"]["found"] == r["record"]["items"] == 6
+    same = tc.check("الجمعة ٢٧ مارس", MARKS, words_line(["ةعمجلا", "27", "سرام"], 100), "", ST)
+    assert same["markdown"] == "الجمعة ٢٧ مارس" and len(same["reasons"]) == 1
+    assert same["reasons"][0].startswith("page text check: Arabic-Indic digits in the page text, Latin in the PDF")
+    kept = tc.check("الجمعة ٢٧ مارس", MARKS, words_line(["ةعمجلا", "27", "سرام"], 100), "",
+                    {**ST, "page_text_unsettled": "keep"})
+    assert kept["reasons"] == [] and kept["record"]["not_settled"] == 1
+    moved = tc.check("نشاطها إلا بعد", MARKS, words_line(["اهطاشن", "لإا", "دعب"], 100), "", ST)
+    assert moved["markdown"] == "نشاطها إلا بعد" and "hamza in another place" in moved["reasons"][0]
+    junk = tc.check("السيد إن ناصر محمد", MARKS, words_line(["ديسلا", "رس\ufffdان", "دمحم"], 100), "", ST)
+    assert junk["markdown"] == "السيد إن ناصر محمد" and junk["record"]["found"] == 1
+    assert junk["reasons"] == ["page text check: only 1 of 3 numbers and hamza words found in the PDF text layer"]
+    assert tc.check(md, MARKS, [], "scan", ST)["reasons"] == \
+        ["page text check: the PDF text layer cannot be used (scan)"]
+    inside = tc.check("بيانات اولية", MARKS, words_line(["تانايب", "ةيلوأ"], 500), "", ST)
+    assert inside["record"]["found"] == 0 and inside["markdown"] == "بيانات اولية"
+    assert tc.check("Source of the report", MARKS, [], "scan", ST)["reasons"] == []
+
+
+def test_page_text_check_in_the_export_report_collect_and_label(data, tmp_path, monkeypatch):
+    from ocrsaai.tables import pdfnumbers
+    g = grid("rtl", "المنطقة", "5")
+    add_page(data, "b", "PK", [("machine_confirmed", None, g)], "بيانات اولية\n\n[[TABLE 1]]")
+    add_page(data, "b", "PS", [("machine_confirmed", None, g)], "بيانات ٢٠١٩\n\n[[TABLE 1]]")
+    add_page(data, "b", "PP", [("reviewed", person(g), g)], "عنوان اولي\n\n[[TABLE 1]]")
+    layer = {"PK": words_line(["تانايب", "ةيلوأ"], 50), "PS": words_line(["تانايب", "2019"], 50),
+             "PP": words_line(["ناونع", "يلوأ"], 50)}
+    monkeypatch.setattr(pdfnumbers, "read_words", lambda pdf, page, box, size: (layer[current[0]], ""))
+    current = ["PK"]
+    from ocrsaai.tables import r3_textcheck
+    real = r3_textcheck.run
+
+    def run(rec, prow, md, marks, st):
+        current[0] = prow["id"]
+        return real(rec, prow, md, marks, st)
+    monkeypatch.setattr(r3_textcheck, "run", run)
+    db = DB(common.batch_dir("b") / "tables.db")
+    assert pt.save_text(db, "PP", "عنوان اولي\n\n[[TABLE 1]]", "A") == []
+    db.c.close()
+    set_rows(data, machine_confirmed=True, page_text_check=True)
+    out, m, rows = export(data, tmp_path)
+    assert sorted(rows) == ["R3_PK", "R3_PP"]
+    k = rows["R3_PK"]
+    assert k["text"].startswith("بيانات أولية\n\n<table")
+    assert (k["label_method"], k["label_detail"]) == ("model+machine_check", {
+        "page_text": "model", "page_text_pdf_check": "PDF text layer check: 2 of 2 numbers and hamza words found, 1 "
+        "corrected from the layer", "tables_machine_confirmed": 1, "tables_person_checked": 0})
+    assert k["page_text_check"]["corrected"][0]["after"] == "بيانات أولية"
+    assert k["machine_checks"][-1].endswith("1 corrected from the layer")
+    p = rows["R3_PP"]
+    assert (p["label_method"], p["label_detail"]["page_text"], p["label_detail"]["tables_person_checked"]) == \
+        ("model+person", "person", 1)
+    assert p["text"].startswith("عنوان اولي") and "page_text_check" not in p
+    db = DB(common.batch_dir("b") / "tables.db")
+    assert pt.draft(db, "PK")["markdown"] == "بيانات اولية\n\n[[TABLE 1]]"
+    db.c.close()
+    rep = (out / "export_report.md").read_text()
+    assert "pages checked 2, corrected 1 (1 words and numbers), held back by it 1" in rep
+    assert "- PK line 1: بيانات اولية → بيانات أولية (hamza: اولية -> أولية)" in rep
+    assert "- PS: page text check: Arabic-Indic digits in the page text, Latin in the PDF text layer" in rep
+    code, _ = check(out, monkeypatch)
+    assert code == 0
+    m = r3_collect.main(["--batches", "b", "--out", str(data / "coll")])
+    md = (data / "coll" / "MANIFEST.md").read_text()
+    assert "pages checked 2, corrected 1 (1 words and numbers), held back by it 1: Arabic-Indic digits" in md
+    pages = {x["page"]: x for x in map(json.loads, open(data / "coll" / "draft" / "r3_pages.jsonl"))}
+    assert pages["PS"]["reasons"][0].startswith("page text check: Arabic-Indic digits")
+
+
+def test_look_alike_tables_are_repeats_only_when_their_numbers_repeat():
+    base = [cell(0, 0, "البند", True), cell(0, 1, "القيمة", True)]
+    a = {"dir": "rtl", "cells": base + [cell(r, c, str(100 * r + c)) for r in range(1, 5) for c in range(2)]}
+    b = {"dir": "rtl", "cells": base + [cell(r, c, str(900 + 7 * r + c)) for r in range(1, 5) for c in range(2)]}
+    c = {"dir": "rtl", "cells": base + [cell(r, c, str(100 * r + c) if r < 4 else "1") for r in range(1, 5)
+                                        for c in range(2)]}
+    ta, tb, tcc = html(a), html(b), html(c)
+    assert r3_check.repeat_share(ta, tb) == 0 and r3_check.repeat_share(ta, tcc) == 0.75
+    rows = [{"id": "R3_A#1", "text": ta, "split": "train"}, {"id": "R3_B#1", "text": tb, "split": "eval"},
+            {"id": "R3_C#1", "text": tcc, "split": "eval"}]
+    owner = {"R3_A#1": "R3_A", "R3_B#1": "R3_B", "R3_C#1": "R3_C"}
+    dh = {"R3_A#1": 0, "R3_B#1": 1, "R3_C#1": 3}
+    alike = []
+    bad, warn = r3_check.twins(rows, dh, 0, owner, None, alike)
+    assert [(x, y) for x, y, _ in bad] == [("R3_A#1", "R3_C#1")]
+    assert "75% of the number cells repeat" in bad[0][2]
+    assert [(x, y) for x, y, _ in alike] == [("R3_A#1", "R3_B#1"), ("R3_B#1", "R3_C#1")]
+    crops = [{"id": "R3_A", "text": ta, "split": "train"}, {"id": "R3_B", "text": tb, "split": "eval"}]
+    bad, _ = r3_check.twins(crops, {"R3_A": 0, "R3_B": 1}, 0)
+    assert bad == [("R3_A", "R3_B", "images that look alike (dHash)")]
+    words = {"dir": "rtl", "cells": base + [cell(1, 0, "الرياض"), cell(1, 1, "جدة")]}
+    other = {"dir": "rtl", "cells": base + [cell(1, 0, "مكة"), cell(1, 1, "الدمام")]}
+    assert r3_check.repeat_share(html(words), html(words)) == 1
+    assert r3_check.repeat_share(html(words), html(other)) == 0.5
