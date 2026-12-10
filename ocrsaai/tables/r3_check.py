@@ -45,7 +45,10 @@ evidence), a token the text layer has only inside a figure box (a number of two 
 not appear in the text outside the tables. Counting is per table: every quota line counts tables, a page with 3
 tables counting 3; eval with a second checker, styled, person or machine come from table_details on page rows. The
 near-duplicate and split checks compare tables one by one across rows (a table of a page row is named
-<row id>#<n>); two tables of the same row are not compared with each other. Same image and dHash stay per row.
+<row id>#<n>); two tables of the same row are not compared with each other. The same-image check stays per row;
+the dHash check is per table on page rows, on the table cut from the page image at its table_details box_in_page (a
+dHash of a whole page sees mostly the page template: on the real batches it matched different GASTAT pages of one
+layout).
 
 Prints the report, writes <dir>/check_report.md, exits 1 when any row fails.
 """
@@ -252,7 +255,7 @@ def twins(rows: list[dict], dh: dict, near_share: float | None = DEFAULTS["near_
           owner: dict | None = None, image_sides: dict | None = None) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Pairs of rows that hold the same table: (id, other id, how) for pairs on different sides of the split, and
     warnings for pairs on the same side. rows may be one entry per table (owner: entry id -> row id; two entries of
-    one row are not compared); dh and image_sides are per row."""
+    one row are not compared); dh is keyed like rows, or by row id with image_sides giving those rows' sides."""
     by_text, by_key = defaultdict(list), defaultdict(list)
     side = {**(image_sides or {}), **{str(r.get("id")): r.get("split") for r in rows}}
     owner = owner or {}
@@ -344,7 +347,14 @@ def main() -> None:
         if p.is_file():
             sha[hashlib.sha256(p.read_bytes()).hexdigest()].append(str(r["id"]))
             im = cv2.imread(str(p))
-            if im is not None:
+            if im is not None and r.get("doc_type") == PAGE:
+                for i, d in enumerate(r.get("table_details") or [], 1):
+                    b = d.get("box_in_page") if isinstance(d, dict) else None
+                    if isinstance(b, list) and len(b) == 4:
+                        x0, y0, x1, y1 = (max(0, int(v)) for v in b)
+                        if im[y0:y1, x0:x1].size:
+                            dh[f"{r['id']}#{i}"] = int(dhash(im[y0:y1, x0:x1]), 16)
+            elif im is not None:
                 dh[str(r["id"])] = int(dhash(im), 16)
     for same in sha.values():
         if len(same) > 1:
