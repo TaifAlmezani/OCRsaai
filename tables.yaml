@@ -34,6 +34,9 @@
 #            rule: "vote" (default; batch 1, 2 and the R3 batches before 10 Dec) or "r3v2" (T, 10 Dec): after the
 #              vote, the page check (pagecheck.py), PaddleOCR-VL (pocrvl.py) and the rule of r3_confirm.py say
 #              whether the machines confirm Gemini's grid; label_rest runs those steps only with r3v2.
+#            text_check: false (default) or true (R3 only, T33): the page check also compares every cell's text with
+#              the PDF words in its box, so a word table with no number check can be verified and its direction and
+#              column order proved (pagecheck.py, "Text check").
 # cells      Nuqta and AIN read cells the cheap sources did not settle.
 #            run: false skips the step in label_rest (for r3v2 batches: T trusts Gemini's text, so the readers are
 #              not needed for acceptance; cells are then "gemini only" or settled by the PDF digits). A cell taller than one text line is
@@ -130,6 +133,7 @@ structure:
   agree: 0.95
   approx_boxes: false
   rule: vote
+  text_check: false
 
 cells:
   voters: [A, B]

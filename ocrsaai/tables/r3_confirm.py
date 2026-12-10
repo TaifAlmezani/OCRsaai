@@ -21,6 +21,12 @@ direction as the structure vote sees it (structure.directed), first reason that 
   9. PaddleOCR-VL agrees with Gemini's grid (0.95; its grid mirrored for a right-to-left table; a cut answer is no
      answer)                                                                        -> confirmed
  10. otherwise                                                                      -> person
+With structure.text_check (T33) the page check may verify a word table by its text (pagecheck.py, field "text"), with
+the direction proved by the mirror test, which clears step 5 as a number check does; and a passing, direction-proved
+text check counts as tested column order in step 7 (its rows with 2 different texts that match); the checks then
+list "text check: ...". When the text check is the only column order proof, steps 8 and 9 need full agreement (1.0):
+it cannot see where a row span ends (r3c1 ummalqura 4874 p19, eye check: the PDF grid agreed 0.991 with a group span
+one row short, and the text of every cell matched).
 SLANeXt and Qwen no longer vote; SLANeXt boxes are still used to place cells.
 Choices beyond T20's text: step 4 sends a reversed row to a person whichever source would confirm (T20 asked it only
 before PaddleOCR-VL and the PDF grid; the page check verified none of the 22 such grids of r3s1, so this costs
@@ -75,6 +81,8 @@ def rule(t, rec: dict, src: dict, s: dict | None, page: dict | None, pocrvl: dic
     page = page or {}
     order = page.get("order") or {}
     verdict = page.get("verdict")
+    text = page.get("text") or {}
+    text_rows = text.get("distinct_rows", 0) if text.get("ok") and text.get("direction") == "proved" else 0
     out = {"rule": RULE, "confirmed": False, "checks": [], "pagecheck": verdict, "order": order or None}
 
     def person(step: int, why: str) -> dict:
@@ -84,6 +92,9 @@ def rule(t, rec: dict, src: dict, s: dict | None, page: dict | None, pocrvl: dic
         checks = [check]
         if order.get("rows_ok"):
             checks.append(f"column order: {order['rows_ok']} rows in order")
+        if page.get("rows_by") == "text" or text_rows:
+            checks.append(f"text check: {text.get('match')} of {text.get('cells')} cells match the PDF words, "
+                          f"direction {text.get('direction')}")
         return {**out, "confirmed": True, "step": step, "why": why, "checks": checks,
                 "grid": json.loads(json.dumps(gem))}
 
@@ -102,8 +113,10 @@ def rule(t, rec: dict, src: dict, s: dict | None, page: dict | None, pocrvl: dic
         return person(5, dir_notes[0] + " (the page check did not verify the grid in the page's direction)")
     if verdict == "verified":
         return confirmed(6, "page check verified", "page check: verified")
-    if not order.get("rows_ok"):
+    if not order.get("rows_ok") and not text_rows:
         return person(7, "no row for the column order check, and the page check did not verify the grid")
+    if not order.get("rows_ok"):
+        agree = 1.0
     pdf_agree = (s.get("agree") or {}).get("pdfgrid~gemini")
     if repaired is not None:
         pdf_agree = round(grid.structure_agree(have["pdfgrid"], gem), 3) if have.get("pdfgrid") else None
