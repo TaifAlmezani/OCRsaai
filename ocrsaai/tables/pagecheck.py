@@ -14,6 +14,15 @@ Visible rules: a PDF rule counts only along the parts where it shows in the crop
 those 4 px to either side by more than 30 grey levels, or the two sides differ: the edge of a filled area). GASTAT
 draws row rules under filled merged cells; counted, they made real merged cells look cut.
 
+Title block: SAMA's older bulletins (December 2020, December 2022) print the table title and the unit line inside
+the table frame, above a rule that crosses the whole table, and the layout box takes them in. Gemini's grid rightly
+starts at the header, so those words fell into the first header row and the frame rule ran "through" its cells (155
+of 178 tables of r3s2 contradicted). without_title drops the words and rules above such a rule before the grid is
+placed: the lowest rule over at least 0.8 of the width, in the top 0.3 of the words' height, with at most 0.15 of
+the words above it, of which at most 0.3 are words of the grid (a header row above a rule is not a title), below
+which every first-row word of the grid that the page has at all is still found. Words are compared by their
+letters without order, since the text layer often holds Arabic words back to front and in presentation forms.
+
 Placement: cellboxes.fill places row and column bands (text lines, word clusters, rules); each band edge is the
 middle between its two bands, and each inner edge then moves to a long visible rule (at least 0.3 of the table)
 within 1.5 text heights, since fill sometimes leaves an edge beside its rule. A grid fill cannot place (a band
@@ -71,6 +80,7 @@ import json
 import re
 import statistics
 import time
+import unicodedata
 from collections import Counter
 
 import cv2
@@ -353,6 +363,40 @@ def row_support(numbers: dict | None, out: dict) -> bool | None:
     return not bad and good >= 0.8 * max(1, cnt.get("number_cells", 0))
 
 
+def letters(s: str) -> str:
+    return "".join(sorted(ch for ch in unicodedata.normalize("NFKC", s) if ch.isalnum()))
+
+
+def without_title(ev: dict, g: dict) -> dict:
+    """The evidence without a title block printed inside the table frame (see the module doc)."""
+    words = ev["words"]
+    keys = [letters(w["text"]) for w in words]
+    mid = [(w["top"] + w["bottom"]) / 2 for w in words]
+    head = {letters(x) for c in g["cells"] if c["r"] == 0 for x in (c.get("text") or "").split()} - {""}
+    known = {letters(x) for c in g["cells"] for x in (c.get("text") or "").split()}
+    found = head & set(keys)
+    if not found:
+        return ev
+    x0, x1 = min(w["x0"] for w in words), max(w["x1"] for w in words)
+    y0, y1 = min(w["top"] for w in words), max(w["bottom"] for w in words)
+    cut = None
+    for p in sorted({p for p, a, z in ev["h_rules"] if min(z, x1) - max(a, x0) >= 0.8 * (x1 - x0)}):
+        if p > y0 + 0.3 * (y1 - y0):
+            break
+        over = [k in known for k, m in zip(keys, mid) if m < p and k]
+        if over and len(over) <= 0.15 * len(words) and sum(over) <= 0.3 * len(over) and \
+                found <= {k for k, m in zip(keys, mid) if m >= p}:
+            cut = p
+    if cut is None:
+        return ev
+    keep = [i for i, m in enumerate(mid) if m >= cut]
+    out = dict(ev, words=[words[i] for i in keep], h_rules=[r for r in ev["h_rules"] if r[0] >= cut - 1],
+               title_cut=cut)
+    if len(ev.get("page_words") or []) == len(words):
+        out["page_words"] = [ev["page_words"][i] for i in keep]
+    return out
+
+
 def check(g: dict, ev: dict | None, crop_wh, numbers: dict | None = None, table_box=(0, 0),
           scale: float = 1.0) -> dict:
     """The page check of grid g (cells r, c, rs, cs, th, text; dir) against the PDF evidence ev in crop pixels
@@ -487,7 +531,8 @@ def gemini_grid(db: DB, t, rec: dict) -> dict | None:
     return json.loads(json.dumps(g)) if g else None
 
 
-def check_table(db: DB, t, rec: dict, g: dict | None = None, order_grid: dict | None = None) -> dict:
+def check_table(db: DB, t, rec: dict, g: dict | None = None, order_grid: dict | None = None,
+                title: bool = True) -> dict:
     """The page check of one table of a batch (Gemini's grid unless g is given), with the column order check of
     order_grid (the grid the structure step chose, from result "structure", unless given) as "order" when the page
     has a text layer."""
@@ -509,6 +554,8 @@ def check_table(db: DB, t, rec: dict, g: dict | None = None, order_grid: dict | 
     if g is None:
         return {"verdict": "no_evidence", "why": "no Gemini grid", "contra": [], "soft": [], "order": order}
     ev = visible_rules(ev, local(t["crop"]))
+    if title:
+        ev = without_title(ev, g)
     try:
         numbers = pdfnumbers.check_table(db, t, grid.from_cells(json.loads(json.dumps(g))))
     except Exception as e:
