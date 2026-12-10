@@ -42,8 +42,8 @@ cd "$(dirname "$(readlink -f "$0")")"
 set -a; source .env; set +a
 export HOST_UID HOST_GID; HOST_UID=$(id -u); HOST_GID=$(id -g)
 B=${1:?batch}; STEP=${2:?step}; shift 2
-UV=(~/.local/bin/uv run -q --with opencv-python-headless --with numpy --with pyyaml)
-UVT=("${UV[@]}" --with httpx --with pdfplumber --with pypdfium2)
+UV=(~/.local/bin/uv run -q --with opencv-python-headless --with numpy --with pyyaml --with httpx)
+UVT=("${UV[@]}" --with pdfplumber --with pypdfium2)
 DC=(docker compose)
 serve() { "${DC[@]}" --profile "$1" up -d "$1"; }
 stop()  { "${DC[@]}" --profile "$1" stop "$1" >/dev/null 2>&1 || true; "${DC[@]}" --profile "$1" rm -f "$1" >/dev/null 2>&1 || true; }
