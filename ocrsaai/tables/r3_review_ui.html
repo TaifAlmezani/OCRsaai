@@ -82,6 +82,9 @@ input[type=text] { width:100%; font:inherit; border:1px solid var(--rule); borde
 #previewrender table { border-collapse:collapse; }
 #previewrender td, #previewrender th { border:1px solid var(--rule); padding:3px 6px; unicode-bidi: plaintext; }
 #previewrender caption { font-weight:600; padding:4px; }
+#ptbox { display:none; margin-top:10px; gap:8px; }
+#ptbox.open { display:grid; }
+#pttext { min-height:240px; font:13px/1.6 ui-monospace, "Segoe UI", Tahoma, monospace; unicode-bidi:plaintext; }
 </style>
 </head>
 <body>
@@ -150,6 +153,13 @@ input[type=text] { width:100%; font:inherit; border:1px solid var(--rule); borde
       <pre id="previewhtml" dir="ltr"></pre>
       <div id="previewrender"></div>
     </div>
+    <div class="card" id="ptbox">
+      <div class="meta"><b>Page text outside the tables</b> · <span id="ptstate"></span></div>
+      <div class="meta">Check it against the scan: every printed line on its own line, in reading order, header first and footer last, a blank line between blocks. Keep each [[TABLE n]] and [[FIGURE n]] line once and alone: they stand for the tables and the figures. No text from inside a figure.</div>
+      <textarea id="pttext" dir="auto" spellcheck="false"></textarea>
+      <div class="toolbar" style="margin:0"><button class="primary" id="ptsave">Save page text</button><button id="ptdraft">Put back the Gemini draft</button><span id="ptsaved" class="status"></span></div>
+      <div class="problems" id="ptproblems"></div>
+    </div>
     <div class="panel" style="margin-top:10px">
       <div class="meta" id="cellinfo">Click a cell. Enter adds a line break inside the cell. Green = confirmed by two sources (Gemini and the PDF digits, Gemini and the PDF number in its row, Gemini and a second reader, or a reading that matches the PDF); blue = the PDF has the same digits printed in another form (separator, sign, %, brackets), pick the PDF form if that is what is printed; never green: a cell whose number the PDF row check reads differently, or where the two other readers outvoted Gemini (they read the same box, which can be the wrong one); white = read by one source only, check it on the scan (Alt+N jumps to the next one). Flag colours come first: yellow = readers disagree, red = digits or a total do not match the PDF, purple = the second check reads it differently, gold underline = settled by the PDF-then-Gemini rule, thin gold edge = brackets, %, dashes or separators. Shift+click a second cell to select a block for Merge. The small numbers above the table are the columns in reading order.</div>
       <div class="chips" id="chips"></div>
@@ -211,6 +221,28 @@ async function loadPage() {
   $("pageimg").src = "/img/page/" + encodeURIComponent(page.id);
   $("pageimg").onload = drawBoxes;
   renderTable();
+  loadPageText();
+}
+async function loadPageText() {
+  const pid = page.id;
+  $("ptbox").classList.remove("open"); $("ptproblems").textContent = ""; $("ptsaved").textContent = "";
+  let r = null;
+  try { r = await api("/api/pagetext/" + encodeURIComponent(pid)); } catch (e) { return; }
+  if (!r || !r.draft || !page || page.id !== pid) return;
+  page.pt = r; $("pttext").value = r.text; ptState(); $("ptbox").classList.add("open");
+}
+function ptState() {
+  const r = page.pt, names = Object.entries(r.tables || {}).map(([n, id]) => `${n} = Table ${page.tables.findIndex(t => t.id === id) + 1}`);
+  $("ptstate").textContent = (r.saved ? `saved by ${r.saved.by}, ${new Date(r.saved.ts * 1000).toLocaleString()}` : "Gemini draft, no person has saved it") +
+    (r.queued ? " · on your list" : "") + (names.length ? " · " + names.join(" · ") : "");
+}
+async function savePageText() {
+  if (!page.pt) return;
+  try {
+    const r = await post("/api/pagetext/" + encodeURIComponent(page.id), {markdown: $("pttext").value});
+    page.pt.saved = r.saved; page.pt.text = r.saved.markdown; $("pttext").value = r.saved.markdown;
+    $("ptproblems").textContent = ""; $("ptsaved").textContent = "Saved " + new Date().toLocaleTimeString(); ptState();
+  } catch (e) { $("ptproblems").textContent = "Not saved: " + (e.problems || [String(e)]).join(" · "); }
 }
 function cur() { return page.tables[ti]; }
 function drawBoxes() {
@@ -562,9 +594,12 @@ $("note").oninput = () => queueSave();
 $("skiptable").onclick = async () => { const why = prompt("Why skip this table?"); if (why === null) return; clearTimeout(saveTimer); await save("skip", {reason: why}); await goNext(); };
 $("skippage").onclick = async () => { const why = prompt("Why skip this page? A reserve page takes its place."); if (why === null) return;
   await post("/api/page/" + encodeURIComponent(page.id), {action: "skip", note: why}); await loadQueue(); };
+$("ptsave").onclick = savePageText;
+$("ptdraft").onclick = () => { if (page.pt) $("pttext").value = page.pt.draft; };
 $("prev").onclick = () => { qi = (qi - 1 + queue.length) % queue.length; loadPage(); };
 $("next").onclick = () => { qi = (qi + 1) % queue.length; loadPage(); };
 document.addEventListener("keydown", e => {
+  if (document.activeElement === $("pttext")) return;
   const typing = ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName);
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); accept(); }
   else if (e.key === "Tab" && !typing) { e.preventDefault(); nextFlag(e.shiftKey); }

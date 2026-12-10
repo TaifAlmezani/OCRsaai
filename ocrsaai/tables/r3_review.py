@@ -51,6 +51,15 @@ counting the requester has not ruled on yet; pre-filled from the inventory resul
 exported as mirror_layout), and per cell lines (only when more than one line; empty lines dropped) with text
 the lines joined by one space. The direction box also shows the table's own layout hint and its reasons from the
 page row (table_dirs, table_dir_why of r3_pick.py). Page notes and page skips go to pages.review and pages.status as in review.py.
+
+Page text (full-page rows, r3_pagerow.py): GET /api/pagetext/<page> gives the page's text outside the tables, the
+latest good Gemini draft of the batch's pagetext.prompt_version (r3_pagetext.draft) or the text a person saved
+(r3_pagetext.saved_text), with the table id of each [[TABLE n]] mark; {"draft": null} when the page has no draft or
+the database has no pagetext table. POST /api/pagetext/<page> {"markdown"} saves it by r3_pagetext.save_text (table
+pagetext_final, made on the first save; the pagetext rows are not changed): 403 for a name not in the people file,
+422 with the problems when a check fails (a mark missing or doubled, a table written, ...). The export then uses the
+saved text, and the page text counts as checked by that person. The page shows the text under the table for any page
+with a draft; the review list (r3_queue.py) says which pages are T's.
 """
 from __future__ import annotations
 
@@ -398,6 +407,38 @@ def make_app(batch: str, no_login: bool = False, reviewer: str = "local",
         db.set_table(tid, **kw)
         return {"ok": True, "status": kw["status"], "job": job_of(kw["status"], g or old, split, user, people,
                                                                    None if q is None else tid in q)}
+
+    def page_prompt() -> str:
+        from .common import load_cfg
+        return (load_cfg(batch, save=False).get("pagetext") or {}).get("prompt_version") or "p1"
+
+    @app.get("/api/pagetext/{pid}")
+    def get_pagetext(pid: str, user: str = Depends(who)):
+        from . import r3_pagetext
+        if not db.page(pid):
+            raise HTTPException(404)
+        d = r3_pagetext.draft(db, pid, page_prompt())
+        if not d:
+            return {"draft": None}
+        s = r3_pagetext.saved_text(db, pid)
+        q = queue_of() or {}
+        ids = [t["id"] for t in db.c.execute("SELECT id FROM tables WHERE page=?", (pid,))]
+        return {"draft": d["markdown"], "saved": s, "text": s["markdown"] if s else d["markdown"],
+                "tables": {k: v.get("table") for k, v in d["marks"].items() if k.startswith("TABLE ")},
+                "queued": any(i in q for i in ids)}
+
+    @app.post("/api/pagetext/{pid}")
+    async def save_pagetext(pid: str, request: Request, user: str = Depends(who)):
+        from . import r3_pagetext
+        if not db.page(pid):
+            raise HTTPException(404)
+        if user not in r3_export.read_people(people_file):
+            raise HTTPException(403, {"problems": [f"{user} is not in the people file {people_file}"]})
+        md = str((await request.json()).get("markdown") or "")
+        bad = r3_pagetext.save_text(db, pid, md, user, page_prompt())
+        if bad:
+            raise HTTPException(422, {"problems": bad})
+        return {"ok": True, "saved": r3_pagetext.saved_text(db, pid)}
 
     @app.post("/api/page/{pid}")
     async def save_page(pid: str, request: Request, user: str = Depends(who)):

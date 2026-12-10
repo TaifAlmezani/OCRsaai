@@ -35,6 +35,18 @@ several header rows, row-header column, totals row, styled, capture mix, tables 
 Spans and header rows are read from the HTML, row_header and totals_row from the tables field, styled tables (a
 row whose styled list is not empty) from the styled field the export writes from the review page's tick.
 
+Full-page rows (doc_type table_page, r3_pagerow.py): text is the page Markdown with 0 to n tables. Each
+<table>...</table> in it is read and checked as above and must stand as a block of its own (a blank line before and
+after); tables has one entry per HTML table, in the same order, each dir equal to its table's; table_details, when
+present, has the same length. Outside the tables: no [[TABLE n]] or [[FIGURE n]] mark left, no Markdown pipe table, no
+HTML tag but figure tags, each figure tag alone on its line, no tatweel next to a letter and no percent sign before
+its number (the rules the export applies). When the folder has figure_text.jsonl (the export's PDF text-layer
+evidence), a token the text layer has only inside a figure box (a number of two or more digits or a Latin word) must
+not appear in the text outside the tables. Counting is per table: every quota line counts tables, a page with 3
+tables counting 3; eval with a second checker, styled, person or machine come from table_details on page rows. The
+near-duplicate and split checks compare tables one by one across rows (a table of a page row is named
+<row id>#<n>); two tables of the same row are not compared with each other. Same image and dHash stay per row.
+
 Prints the report, writes <dir>/check_report.md, exits 1 when any row fails.
 """
 from __future__ import annotations
@@ -58,6 +70,7 @@ REQUIRED = ["id", "image", "text", "language", "source", "licence", "labeller", 
 METHODS = {"person", "pdf_text_layer+person_order", "renderer", "model+person"}
 CAPTURES = {"digital", "scan", "phone_photo"}
 FIGURE = re.compile(r'<img src="images/bbox_(\d+)_(\d+)_(\d+)_(\d+)\.jpg" />')
+PAGE = "table_page"
 QUOTA = {"total": (800, 2000), "ltr": (320, 800), "eval": (200, 500), "spans": (240, 600), "styled": (150, 500)}
 
 
@@ -72,8 +85,54 @@ def figure_ok(text: str) -> bool:
     return True
 
 
-def check_row(r: dict, root: Path) -> tuple[list[str], dict | None]:
+def page_text(text: str, figures: dict | None = None) -> tuple[list[str], list[dict]]:
+    """Problems of a page row's text and the grids of its tables in text order (see the doc)."""
+    from .r3_pagerow import FIGURE_TAG, TABLE_HTML, outside_tables, tokens
+    from .r3_pagetext import HTML_TAG, MARK, PIPE_ROW, PIPE_RULE
+    bad, grids = [], []
+    for i, m in enumerate(TABLE_HTML.finditer(text), 1):
+        g = r3_format.from_html(m.group(0))
+        bad += [f"table {i}: html: {p}" for p in g["problems"]]
+        if g["dir"] not in ("rtl", "ltr"):
+            bad.append(f"table {i}: dir is not rtl or ltr")
+        bad += [f"table {i}: {b}" for b in r3_format.rule_breaks(g)]
+        before, after = text[:m.start()], text[m.end():]
+        if (before and not before.endswith("\n\n")) or (after and not after.startswith("\n\n")):
+            bad.append(f"table {i} is not a block of its own")
+        grids.append(g)
+    rest = TABLE_HTML.sub("", text)
+    if "<table" in rest or "</table>" in rest:
+        bad.append("a table tag outside a whole table")
+    if MARK.search(rest):
+        bad.append("a [[TABLE n]] or [[FIGURE n]] mark is left in the text")
+    lines = rest.splitlines()
+    if any(PIPE_RULE.match(a) and PIPE_ROW.match(b) for a, b in zip(lines, lines[1:])) or \
+            any(PIPE_ROW.match(a) and PIPE_RULE.match(b) for a, b in zip(lines, lines[1:])):
+        bad.append("Markdown table in the text")
+    other = [m.group(0) for m in HTML_TAG.finditer(rest) if not m.group(0).lower().startswith("<img")]
+    if other:
+        bad.append(f"HTML tag outside the tables: {other[0][:40]}")
+    if any("<img" in ln and not FIGURE_TAG.fullmatch(ln.strip()) for ln in lines):
+        bad.append("a figure tag is not alone on its line")
+    plain = outside_tables(text)
+    if r3_format.STRETCH.search(plain):
+        bad.append("tatweel in the text outside the tables")
+    m = r3_format.PERCENT_FIRST.search(plain)
+    if m:
+        bad.append(f"percent sign before the number in the text: {m.group(0).strip()}")
+    if figures and figures.get("layer") == "ok":
+        mine = tokens(plain)
+        for f in figures.get("figures") or []:
+            hit = sorted(mine & set(f.get("only") or []))
+            if hit:
+                bad.append(f"text from inside the figure at {f.get('box')}: {', '.join(hit[:5])}")
+    return bad, grids
+
+
+def check_row(r: dict, root: Path, figures: dict | None = None) -> tuple[list[str], dict | list | None]:
+    """Problems of one row, and the grid of its table (a list of grids, in text order, for a page row)."""
     bad = []
+    page = r.get("doc_type") == PAGE
     machine = r.get("label_method") == MACHINE_METHOD
     for k in REQUIRED:
         if k not in r:
@@ -102,16 +161,22 @@ def check_row(r: dict, root: Path) -> tuple[list[str], dict | None]:
     if isinstance(text, str) and text:
         if "<img" in text and not figure_ok(text):
             bad.append("an <img> tag does not match the figure pattern")
-        t = text.strip()
-        if not (t.startswith("<table") and t.endswith("</table>")):
-            bad.append("text is not exactly one table")
-        g = r3_format.from_html(text)
-        bad += [f"html: {p}" for p in g["problems"]]
-        if g["dir"] not in ("rtl", "ltr"):
-            bad.append("dir is not rtl or ltr")
-        bad += r3_format.rule_breaks(g)
+        if page:
+            more, g = page_text(text, figures)
+            bad += more
+        else:
+            t = text.strip()
+            if not (t.startswith("<table") and t.endswith("</table>")):
+                bad.append("text is not exactly one table")
+            g = r3_format.from_html(text)
+            bad += [f"html: {p}" for p in g["problems"]]
+            if g["dir"] not in ("rtl", "ltr"):
+                bad.append("dir is not rtl or ltr")
+            bad += r3_format.rule_breaks(g)
     tabs = r.get("tables")
-    if tabs is not None:
+    if page:
+        bad += page_tables(r, g)
+    elif tabs is not None:
         if not isinstance(tabs, list) or len(tabs) != 1 or not isinstance(tabs[0], dict):
             bad.append("tables does not have exactly one entry")
         else:
@@ -146,6 +211,28 @@ def check_row(r: dict, root: Path) -> tuple[list[str], dict | None]:
     return bad, g
 
 
+def page_tables(r: dict, grids: list | None) -> list[str]:
+    bad = []
+    tabs, det = r.get("tables"), r.get("table_details")
+    if not isinstance(tabs, list) or not all(isinstance(m, dict) for m in tabs):
+        return ["tables is not a list of entries"]
+    if grids is not None and len(tabs) != len(grids):
+        bad.append(f"tables has {len(tabs)} entries for {len(grids)} HTML tables")
+    for i, m in enumerate(tabs, 1):
+        if grids is not None and i <= len(grids) and m.get("dir") != grids[i - 1]["dir"]:
+            bad.append(f"tables entry {i}: dir {m.get('dir')} differs from the HTML dir {grids[i - 1]['dir']}")
+        for k in ("row_header", "totals_row"):
+            if not isinstance(m.get(k), bool):
+                bad.append(f"tables entry {i}: {k} is not true or false")
+    if det is not None:
+        if not isinstance(det, list) or len(det) != len(tabs) or not all(isinstance(x, dict) for x in det):
+            bad.append("table_details does not have one entry per table")
+        elif not all(isinstance(x.get("styled", []), list) and all(isinstance(s, str) for s in x.get("styled", []))
+                     for x in det):
+            bad.append("table_details styled is not a list of strings")
+    return bad
+
+
 def label_key(text: str) -> str | None:
     """The content key of a row's label: its cell texts split into words."""
     g = r3_format.from_html(text or "")
@@ -161,12 +248,14 @@ def label_pairs(text: str) -> set[str]:
     return number_pairs(number_rows(list(rows.values())))
 
 
-def twins(rows: list[dict], dh: dict, near_share: float | None = DEFAULTS["near_share"]
-          ) -> tuple[list[tuple[str, str, str]], list[str]]:
+def twins(rows: list[dict], dh: dict, near_share: float | None = DEFAULTS["near_share"],
+          owner: dict | None = None, image_sides: dict | None = None) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Pairs of rows that hold the same table: (id, other id, how) for pairs on different sides of the split, and
-    warnings for pairs on the same side."""
+    warnings for pairs on the same side. rows may be one entry per table (owner: entry id -> row id; two entries of
+    one row are not compared); dh and image_sides are per row."""
     by_text, by_key = defaultdict(list), defaultdict(list)
-    side = {str(r.get("id")): r.get("split") for r in rows}
+    side = {**(image_sides or {}), **{str(r.get("id")): r.get("split") for r in rows}}
+    owner = owner or {}
     for r in rows:
         rid = str(r.get("id"))
         if isinstance(r.get("text"), str) and r["text"]:
@@ -197,6 +286,8 @@ def twins(rows: list[dict], dh: dict, near_share: float | None = DEFAULTS["near_
                 pairs.add((x, y, "images that look alike (dHash)"))
     bad, warn = [], []
     for x, y, how in sorted(pairs):
+        if owner.get(x, x) == owner.get(y, y):
+            continue
         if side.get(x) != side.get(y):
             bad.append((x, y, how))
         else:
@@ -218,6 +309,12 @@ def main() -> None:
     root = Path(a.dir)
     fails: dict[str, list[str]] = defaultdict(list)
     rows, grids, ids = [], {}, Counter()
+    figures = {}
+    if (root / "figure_text.jsonl").is_file():
+        for x in open(root / "figure_text.jsonl", encoding="utf-8"):
+            if x.strip():
+                f = json.loads(x)
+                figures[str(f.get("id"))] = f
     for i, raw in enumerate(open(root / "r3_tables.jsonl", encoding="utf-8"), 1):
         if not raw.strip():
             continue
@@ -228,7 +325,7 @@ def main() -> None:
             continue
         key = str(r.get("id") or f"line {i}")
         ids[key] += 1
-        bad, g = check_row(r, root)
+        bad, g = check_row(r, root, figures.get(key))
         fails[key] += bad
         rows.append(r)
         grids[key] = g
@@ -253,32 +350,59 @@ def main() -> None:
         if len(same) > 1:
             for k in same:
                 fails[k].append(f"same image as {', '.join(x for x in same if x != k)}")
-    bad, warn = twins(rows, dh, a.near_share)
+    from .r3_pagerow import TABLE_HTML
+    per_table, owner = [], {}
+    for r in rows:
+        if r.get("doc_type") == PAGE and isinstance(r.get("text"), str):
+            for i, m in enumerate(TABLE_HTML.finditer(r["text"]), 1):
+                tid = f"{r.get('id')}#{i}"
+                owner[tid] = str(r.get("id"))
+                per_table.append({"id": tid, "text": m.group(0), "split": r.get("split")})
+        else:
+            per_table.append(r)
+    bad, warn = twins(per_table, dh, a.near_share, owner, {str(r.get("id")): r.get("split") for r in rows})
     for x, y, how in bad:
-        fails[x].append(f"{how} as {y}, which is on the other side of the split")
-        fails[y].append(f"{how} as {x}, which is on the other side of the split")
+        fails[owner.get(x, x)].append(f"{how} as {y}, which is on the other side of the split")
+        fails[owner.get(y, y)].append(f"{how} as {x}, which is on the other side of the split")
     failed = {k: v for k, v in fails.items() if v}
 
-    n = len(rows)
-    meta = {k: r3_format.table_meta(g) for k, g in grids.items() if g}
-    tabs = [r["tables"][0] if isinstance(r.get("tables"), list) and r["tables"] and isinstance(r["tables"][0], dict)
-            else {} for r in rows]
-    ltr = sum(1 for g in grids.values() if g and g["dir"] == "ltr")
-    ev = [r for r in rows if r.get("split") == "eval"]
-    ev_checked = sum(1 for r in ev if r.get("checked_by"))
-    spans = sum(1 for m in meta.values() if m["has_spans"] or m["header_rows"] >= 2)
-    rowh = sum(1 for t in tabs if t.get("row_header") is True)
-    tot = sum(1 for t in tabs if t.get("totals_row") is True)
-    styled = sum(1 for r in rows if isinstance(r.get("styled"), list) and r["styled"])
-    cap = Counter(r.get("capture") for r in rows)
-    src = Counter(str(r.get("group", "")).split(":")[0] for r in rows)
+    units = []
+    for r in rows:
+        g = grids.get(str(r.get("id")))
+        tabs = r.get("tables") if isinstance(r.get("tables"), list) else []
+        if r.get("doc_type") == PAGE:
+            det = r.get("table_details") if isinstance(r.get("table_details"), list) else []
+            for i, gi in enumerate(g or []):
+                e = tabs[i] if i < len(tabs) and isinstance(tabs[i], dict) else {}
+                d = det[i] if i < len(det) and isinstance(det[i], dict) else {}
+                units.append({"row": r, "grid": gi, "entry": e, "styled": d.get("styled"),
+                              "checked_by": d.get("checked_by"), "method": d.get("label_method")})
+        else:
+            units.append({"row": r, "grid": g, "entry": tabs[0] if tabs and isinstance(tabs[0], dict) else {},
+                          "styled": r.get("styled"), "checked_by": r.get("checked_by"),
+                          "method": r.get("label_method")})
+    n = len(units)
+    meta = [r3_format.table_meta(u["grid"]) for u in units if u["grid"]]
+    ltr = sum(1 for u in units if u["grid"] and u["grid"]["dir"] == "ltr")
+    ev = [u for u in units if u["row"].get("split") == "eval"]
+    ev_checked = sum(1 for u in ev if u["checked_by"])
+    spans = sum(1 for m in meta if m["has_spans"] or m["header_rows"] >= 2)
+    rowh = sum(1 for u in units if u["entry"].get("row_header") is True)
+    tot = sum(1 for u in units if u["entry"].get("totals_row") is True)
+    styled = sum(1 for u in units if isinstance(u["styled"], list) and u["styled"])
+    cap = Counter(u["row"].get("capture") for u in units)
+    src = Counter(str(u["row"].get("group", "")).split(":")[0] for u in units)
+    pages = [r for r in rows if r.get("doc_type") == PAGE]
     groups = defaultdict(set)
     for r in rows:
         groups[r.get("split")].add(r.get("group"))
     n_groups = len({r.get("group") for r in rows})
     first = (root / "export_report.md").read_text().splitlines()[:1] if (root / "export_report.md").exists() else []
     rep = [REHEARSAL, ""] if first == [REHEARSAL] else []
-    rep += [f"# R3 check: {root}", "", f"Rows: {n}. Rows that fail: {len(failed)}.", ""]
+    rep += [f"# R3 check: {root}", "", f"Rows: {len(rows)}. Rows that fail: {len(failed)}.", ""]
+    if pages:
+        rep += [f"Full-page rows: {len(pages)}, holding {sum(len(grids.get(str(r.get('id'))) or []) for r in pages)} "
+                f"tables; table-crop rows: {len(rows) - len(pages)}. Every count below is per table: {n} tables.", ""]
     if failed:
         rep += ["## Failing rows", ""] + [f"- {k}: {'; '.join(v)}" for k, v in sorted(failed.items())] + [""]
     machine = [r for r in rows if r.get("label_method") == MACHINE_METHOD]
@@ -296,6 +420,14 @@ def main() -> None:
             sp = Counter(r.get("split") for r in rs)
             rep.append(f"| {name} | {sp['train']} | {sp['eval']} | {len(rs)} |")
         rep.append("")
+    if pages:
+        rep += ["## Who checked the tables", "", "| Tables | Train | Eval | All |", "|---|---|---|---|"]
+        for name, us in (("Saved by a person", [u for u in units if u["method"] != MACHINE_METHOD]),
+                         ("Machine-confirmed, no person", [u for u in units if u["method"] == MACHINE_METHOD])):
+            sp = Counter(u["row"].get("split") for u in us)
+            rep.append(f"| {name} | {sp['train']} | {sp['eval']} | {len(us)} |")
+        txt = Counter((r.get("label_parts") or {}).get("page_text") for r in pages)
+        rep += ["", f"Page text: saved by a person on {txt['model+person']} pages, Gemini only on {txt['model']}.", ""]
     rep += ["## Against R3 (b) and (d)", "", "| Item | Count | Share | Minimum | Target |", "|---|---|---|---|---|",
             line("Tables", n, None, *QUOTA["total"]),
             line("Laid out left to right", ltr, n, f"{QUOTA['ltr'][0]} and 40%", QUOTA["ltr"][1]),

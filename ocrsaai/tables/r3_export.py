@@ -108,8 +108,13 @@ LICENCE = {
                  "not the official text",
     "sama": "Used with written permission from the Saudi Central Bank (SAMA), December 2026; not an official copy of "
             "SAMA statistics",
+    "journals": "CC BY, per article: each row names the article (authors, title, journal, year, licence, URL)",
+    "joradp": "Algerian Ordinance 03-05 of 19 July 2003, art. 11: laws, regulations and official decisions are not "
+              "protected by copyright. Source: Official Journal of the Algerian Republic (joradp.dz); not the "
+              "official text",
 }
-DOC_TYPE = {"gastat": "statistical_bulletin", "ummalqura": "official_gazette", "sama": "statistical_bulletin"}
+DOC_TYPE = {"gastat": "statistical_bulletin", "ummalqura": "official_gazette", "sama": "statistical_bulletin",
+            "journals": "journal_article", "joradp": "official_gazette"}
 MACHINE_METHOD = "model+machine_check"
 MACHINE_LABELLER = "machine"
 REHEARSAL = "REHEARSAL ONLY: eval rows without a second check were let through (--dry-run-allow-unchecked). " \
@@ -207,8 +212,10 @@ def source_text(rec: dict, k: int, page_image: str) -> str:
 def batch_settings(batch: str) -> dict:
     """r3_export settings of a batch: tables.yaml, then the batch's config.yaml (common.load_cfg, nothing written)."""
     from .common import load_cfg
-    return {"machine_confirmed": False, "machine_eval": True, "person_eval_one_check": False,
-            **(load_cfg(batch, save=False).get("r3_export") or {})}
+    cfg = load_cfg(batch, save=False)
+    return {"machine_confirmed": False, "machine_eval": True, "person_eval_one_check": False, "rows": "table",
+            **(cfg.get("r3_export") or {}),
+            "pagetext_prompt": (cfg.get("pagetext") or {}).get("prompt_version") or "p1"}
 
 
 def machine_checks(decided: dict) -> list[str]:
@@ -237,6 +244,48 @@ def why_out(t: sqlite3.Row, final: dict | None, people: dict, machine_ok: bool =
     if by not in people:
         return f"saved by a name not in the people file ({by or 'none'})"
     return None
+
+
+def approval(db: sqlite3.Connection, t: sqlite3.Row, rec: dict, people: dict, bset: dict, allow_unchecked: bool,
+             record: bool = True) -> dict:
+    """Whether one table goes out, and with which label: {reason (None when it goes out), grid, machine, decided,
+    labeller, checked_by, group, group_name, split}. record=False reads the split registry without adding to it."""
+    final = json.loads(t["final"]) if t["final"] else None
+    machine = t["status"] == "machine_confirmed"
+    out = {"reason": why_out(t, final, people, bool(bset["machine_confirmed"])), "grid": final, "machine": machine,
+           "decided": {}, "labeller": None, "checked_by": None, "group": None, "group_name": None, "split": None}
+    if out["reason"] is not None:
+        return out
+    if rec["source"] not in LICENCE:
+        raise SystemExit(f"{t['id']}: no licence known for source {rec['source']!r}")
+    if rec["source"] == "journals" and not (rec.get("src") or {}).get("licence"):
+        out["reason"] = "no licence recorded for the article"
+        return out
+    group, group_name = group_of(rec)
+    split = split_of(group, record=record)
+    out.update(group=group, group_name=group_name, split=split)
+    if machine:
+        res = {r["source"]: json.loads(r["data"]) if r["data"] else {} for r in db.execute(
+            "SELECT source, data FROM results WHERE tbl=? AND source IN ('decided', 'inventory')", (t["id"],))}
+        from .r3_review import shown_grid
+        grid = shown_grid(None, res.get("decided") or {}, res.get("inventory") or {})
+        out.update(grid=grid, decided=res.get("decided") or {}, labeller=MACHINE_LABELLER)
+        if not grid or not grid.get("cells"):
+            out["reason"] = "machine-confirmed, but no decided grid"
+        elif split == "eval" and not bset["machine_eval"] and not allow_unchecked:
+            out["reason"] = "eval, machine-confirmed, waits for a person"
+        return out
+    labeller = people[str(final["by"])]
+    checker_name = final.get("checked_by")
+    checked_by = people.get(str(checker_name)) if checker_name else None
+    out.update(labeller=labeller, checked_by=checked_by)
+    if checker_name and checked_by is None:
+        out["reason"] = f"second checker not in the people file ({checker_name})"
+    elif checked_by is not None and checked_by == labeller:
+        out["reason"] = "labeller and checker are the same person"
+    elif split == "eval" and checked_by is None and not allow_unchecked and not bset["person_eval_one_check"]:
+        out["reason"] = "eval, waiting for the second check"
+    return out
 
 
 def read_people(path: Path | str) -> dict[str, str]:
@@ -270,7 +319,19 @@ def photo_row(row: dict, rid: str, ph: dict) -> dict:
     return new
 
 
-def licence_of(source: str) -> str:
+def credit_of(src: dict) -> dict:
+    """The CC BY credit of a journal article, from the page's source tags (r3_pick.file_tags)."""
+    return {"authors": src.get("authors") or "", "title": src.get("title") or "", "journal": src.get("journal") or "",
+            "year": str(src.get("date") or ""), "licence": src.get("licence") or "",
+            "url": src.get("page_url") or src.get("source_url") or ""}
+
+
+def licence_of(source: str, src: dict | None = None) -> str:
+    """The licence line of a row. A journal row (src given) names its own article and licence."""
+    if source == "journals" and src is not None:
+        c = credit_of(src)
+        return (f"{c['licence']}: {c['authors']}, \"{c['title']}\", {c['journal']} ({c['year']}), {c['url']}. "
+                "Re-rendered and labelled for OCR training (changed from the original)")
     return LICENCE.get(source, f"unknown: no licence recorded for source {source}")
 
 
@@ -298,7 +359,8 @@ def row_of(t: sqlite3.Row, rec: dict, grid: dict, group: str, group_name: str, s
     if langs:
         row["languages"] = langs
     row.update({
-        "source": source_text(rec, t["k"], page_image), "licence": licence_of(rec["source"]),
+        "source": source_text(rec, t["k"], page_image), "licence": licence_of(rec["source"], rec.get("src") or {}),
+        **({"credit": credit_of(rec.get("src") or {})} if rec["source"] == "journals" else {}),
         "labeller": labeller, "checked_by": checked_by, "label_method": label_method,
         "group": group, "group_name": group_name, "split": split,
         "capture": "scan" if rec.get("scan") else "digital",
@@ -320,8 +382,20 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
     ap.add_argument("--people", default=str(PEOPLE))
     ap.add_argument("--dry-run-allow-unchecked", action="store_true")
     ap.add_argument("--photos", choices=["none", "replace", "add"], default="none")
+    ap.add_argument("--rows", choices=["table", "page"], default=None,
+                    help="one row per table crop or per full page (default: the batches' r3_export.rows)")
     a = ap.parse_args(argv)
-    from .r3_review import shown_grid
+    if a.rows is None:
+        modes = {batch_settings(b)["rows"] for b in dict.fromkeys(a.batches)}
+        if len(modes) > 1:
+            raise SystemExit(f"the batches set different r3_export.rows ({sorted(modes)}); export them apart or "
+                             "pass --rows")
+        a.rows = modes.pop()
+    if a.rows not in ("table", "page"):
+        raise SystemExit(f"r3_export.rows is {a.rows!r}: table or page")
+    if a.rows == "page":
+        from .r3_pagerow import export_pages
+        return export_pages(a, db_paths)
     people = read_people(a.people)
     out = Path(a.out)
     if out.exists() and any(out.iterdir()) and not (out / "r3_tables.jsonl").exists():
@@ -344,47 +418,20 @@ def main(argv: list[str] | None = None, db_paths: dict[str, Path] | None = None)
         shots = accepted_photos(phdir) if a.photos != "none" else {}
         for t in db.execute("SELECT * FROM tables ORDER BY id"):
             seen[batch] += 1
-            final = json.loads(t["final"]) if t["final"] else None
-            reason = why_out(t, final, people, bool(bset["machine_confirmed"]))
             p = db.execute("SELECT * FROM pages WHERE id=?", (t["page"],)).fetchone()
             rec = json.loads(p["rec"])
-            machine = t["status"] == "machine_confirmed"
-            if reason is None:
-                if rec["source"] not in LICENCE:
-                    raise SystemExit(f"{t['id']}: no licence known for source {rec['source']!r}")
-                group, group_name = group_of(rec)
-                split = split_of(group)
-                if machine:
-                    res = {r["source"]: json.loads(r["data"]) if r["data"] else {} for r in db.execute(
-                        "SELECT source, data FROM results WHERE tbl=? AND source IN ('decided', 'inventory')",
-                        (t["id"],))}
-                    final = shown_grid(None, res.get("decided") or {}, res.get("inventory") or {})
-                    labeller, checker_name, checked_by = MACHINE_LABELLER, None, None
-                    if not final or not final.get("cells"):
-                        reason = "machine-confirmed, but no decided grid"
-                    elif split == "eval" and not bset["machine_eval"] and not a.dry_run_allow_unchecked:
-                        reason = "eval, machine-confirmed, waits for a person"
-                else:
-                    labeller = people[str(final["by"])]
-                    checker_name = final.get("checked_by")
-                    checked_by = people.get(str(checker_name)) if checker_name else None
-                    if checker_name and checked_by is None:
-                        reason = f"second checker not in the people file ({checker_name})"
-                    elif checked_by is not None and checked_by == labeller:
-                        reason = "labeller and checker are the same person"
-                    elif split == "eval" and checked_by is None and not a.dry_run_allow_unchecked and \
-                            not bset["person_eval_one_check"]:
-                        reason = "eval, waiting for the second check"
+            ap = approval(db, t, rec, people, bset, a.dry_run_allow_unchecked)
+            reason, machine, split = ap["reason"], ap["machine"], ap["split"]
             if reason:
                 left[reason] += 1
                 left_ids.setdefault(reason, []).append(t["id"])
                 continue
             rid = "R3_" + t["id"]
             crop = crop_of(t, p)
-            row = row_of(t, rec, final, group, group_name, split, labeller, checked_by,
+            row = row_of(t, rec, ap["grid"], ap["group"], ap["group_name"], split, ap["labeller"], ap["checked_by"],
                          MACHINE_METHOD if machine else "model+person")
             if machine:
-                row["machine_checks"] = machine_checks(res.get("decided") or {})
+                row["machine_checks"] = machine_checks(ap["decided"])
                 n_machine[split] += 1
             page_image = row["page_image"]
             if not (out / page_image).exists():
