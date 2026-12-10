@@ -184,7 +184,7 @@ r3_export:
   page_text_unsettled: keep      # a difference the layer cannot settle (r3_textcheck.py): keep Gemini's text (T, 10 Dec), or hold
 
 r3_collect:                      # ./tables_r3.sh all collect (ocrsaai/tables/r3_collect.py); read only, no upload
-  batches: [r3p1, r3b1, r3s1]    # every R3 batch; add a new one here
+  batches: [r3p1, r3b1, r3s1, r3c1, r3s2, r3s3]    # every R3 batch; add a new one here
   out: tables/r3/collected       # relative to DATA_ROOT
 
 r3_augment:                      # ./tables_r3.sh <batch|all> augment (ocrsaai/tables/r3_augment.py); off by default
