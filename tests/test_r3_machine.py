@@ -99,6 +99,21 @@ def test_page_check_rule_through_a_header_cell_with_words_on_both_sides():
     assert out["verdict"] == "contradicted" and any("r0 c0" in x for x in out["contra"]), out
 
 
+def test_title_block_inside_the_frame_is_left_out_of_the_page_check():
+    ev = page()
+    x0, x1 = COLS[0][0], COLS[-1][1]
+    title = [centred("MONETARY", x0, x1, 5, 35)]
+    framed = dict(ev, words=title + ev["words"], h_rules=ev["h_rules"] + [(2, x0, x1)])
+    out = pagecheck.without_title(framed, table())
+    assert out["title_cut"] == ROWS[0][0] and [w["text"] for w in out["words"]] == [w["text"] for w in ev["words"]]
+    assert all(p >= ROWS[0][0] - 1 for p, _, _ in out["h_rules"])
+    assert "title_cut" not in pagecheck.without_title(ev, table())
+    back = [dict(w, text=w["text"][::-1]) for w in ev["words"]]
+    assert "title_cut" not in pagecheck.without_title(dict(ev, words=back), table())
+    header_above_rule = dict(ev, h_rules=ev["h_rules"] + [(ROWS[1][1], x0, x1)])
+    assert "title_cut" not in pagecheck.without_title(header_above_rule, table())
+
+
 def test_page_check_unsure_and_no_evidence():
     assert pagecheck.check(table(), page(), (640, 240), None)["why"] == "no number check"
     bad = {**NUMBERS, "layout": {"missing": [{"after": 1, "rows": ["9 9"]}]}}
