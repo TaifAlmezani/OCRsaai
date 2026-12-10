@@ -177,7 +177,7 @@ r3_export:
   person_eval_one_check: false
   page_text_check: true          # page rows: Gemini-only page text checked against the PDF text layer (r3_textcheck.py)
   page_text_min_found: 0.5       # hold a page when fewer of its numbers and hamza words are found in the layer
-  page_text_unsettled: hold      # a difference the layer cannot settle (r3_textcheck.py): hold the page, or keep
+  page_text_unsettled: keep      # a difference the layer cannot settle (r3_textcheck.py): keep Gemini's text (T, 10 Dec), or hold
 
 r3_collect:                      # ./tables_r3.sh all collect (ocrsaai/tables/r3_collect.py); read only, no upload
   batches: [r3p1, r3b1, r3s1]    # every R3 batch; add a new one here
