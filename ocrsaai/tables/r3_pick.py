@@ -22,10 +22,12 @@ tags (SOURCE_TAGS).
 Options of a kind override max_per_pdf, max_tables_per_page, max_rows, max_cols, max_cells and prefer_cells for that
 kind only (null turns a cap off). A kind with the filter listed takes exactly the tables named in its option
 tables (inventory table ids <page id>_t<k>, e.g. kept by a person from contact sheets); every other check of a page
-still applies. max_per_pdf counts the batch's pages of a PDF, so a kind with a higher cap may
-take more pages of a PDF than the others, never fewer. Cells of a table: rows x columns, rows being the larger of
-the inventory grid's rows and its text lines (as for max_rows), columns the grid's; a table without an inventory
-grid has no known cell count and fails max_cells and prefer_cells.
+still applies. Its option dir (ltr or rtl, only with listed; default none) sets the direction hint of those tables,
+for a direction a person saw on the page (tables the layout boxed but no direction filter took, e.g. SAMA tables
+whose period column has no year signal); without it they get the hint below. max_per_pdf counts the batch's pages
+of a PDF, so a kind with a higher cap may take more pages of a PDF than the others, never fewer. Cells of a
+table: rows x columns, rows being the larger of the inventory grid's rows and its text lines (as for max_rows),
+columns the grid's; a table without an inventory grid has no known cell count and fails max_cells and prefer_cells.
 
 Direction hint per table, from the inventory's dir_guess (a person confirms every direction later): rtl when the
 guess is rtl (right 20 of 20 in the eye check); ltr only when the guess is ltr and a year column, a serial column
@@ -139,14 +141,15 @@ DROP = ("tid", "pid", "source", "pdf", "page", "page_id", "group", "sample", "we
         "page_seconds", "in_batch1", "in_batch2", "rotation")
 DEFAULTS = {"max_per_pdf": 2, "max_tables_per_page": 3, "max_rows": 45, "max_cols": 14, "max_cells": None,
             "prefer_cells": None, "serial_ltr_sources": None, "exclude_batches": [], "skip_pages": [], "fallback": {},
-            "dedupe_batches": None, "near_share": 0.4, "sources": [], "tables": None}
+            "dedupe_batches": None, "near_share": 0.4, "sources": [], "tables": None, "dir": None}
 NOT_DEDUPE = ("_copy", "_boxes", "uitest", "phototest")
 MIN_TOKENS = 8
 MIN_LETTERS = 40
 NEAR_MIN_PAIRS = 20
 ARABIC = re.compile(r"[\u0621-\u064a\u0671-\u06d3\ufb50-\ufdff\ufe70-\ufefc]")
 LATIN = re.compile(r"[A-Za-z]")
-KIND_KEYS = ("max_per_pdf", "max_tables_per_page", "max_rows", "max_cols", "max_cells", "prefer_cells", "tables")
+KIND_KEYS = ("max_per_pdf", "max_tables_per_page", "max_rows", "max_cols", "max_cells", "prefer_cells", "tables",
+             "dir")
 
 
 def hint(r: dict, serial_sources: list[str] | None = None) -> tuple[str, list[str], str | None]:
@@ -491,11 +494,15 @@ def turns(cands: list, rng: random.Random) -> list:
     return out
 
 
-def row_for(pool: Pool, rows: list[dict], kind: str, filt: str, ks: list[int], serial_sources=None) -> dict:
+def row_for(pool: Pool, rows: list[dict], kind: str, filt: str, ks: list[int], serial_sources=None,
+            set_dir: str | None = None) -> dict:
     p = pool.page(rows[0])
     dirs, why, inv = {}, {}, {}
     for r in rows:
         h = hint(r, serial_sources)
+        if set_dir and r["k"] in ks:
+            h = (set_dir, [f"set by a person for the listed table (kind option dir): {set_dir}"] +
+                 [f"inventory: {e}" for e in r.get("dir_evidence") or []])
         dirs[str(r["k"])], why[str(r["k"])] = h[0], h[1]
         inv[str(r["k"])] = {**{k: v for k, v in r.items() if k not in DROP}, "styled": r.get("style") or []}
     row = {"id": p.id, "source": p.source, "pdf": p.pdf, "page": p.page, "kind": kind,
@@ -521,6 +528,8 @@ def pick(batch: str, cfg: dict) -> list[dict]:
     for k, kc in zip(kinds, kcs):
         if k[3] == "listed" and not kc["tables"]:
             raise SystemExit(f"kind {k[0]}: the filter listed needs the option tables")
+        if kc["dir"] not in (None, "ltr", "rtl") or (kc["dir"] and k[3] != "listed"):
+            raise SystemExit(f"kind {k[0]}: the option dir is ltr or rtl, and only with the filter listed")
         kc["tables"] = set(kc["tables"] or ())
     ser = pc["serial_ltr_sources"]
     inv = inventory()
@@ -577,7 +586,7 @@ def pick(batch: str, cfg: dict) -> list[dict]:
             if why:
                 left[why.split(":")[0]] += 1
                 continue
-            row = row_for(pool, inv[pid], name, filt, ks, ser)
+            row = row_for(pool, inv[pid], name, filt, ks, ser, kcs[i]["dir"])
             krs = keys.page(row)
             mine = [(k, kr["key"]) for k, kr in enumerate(krs) if kr["key"]]
             twin = next(((k, seen[key]) for k, key in mine if key in seen), None)
@@ -664,8 +673,8 @@ def report(batch, pc, kinds, rows, got, found, moved, left, inv, refused=(), nea
     lines += ["", f"Cells per table (inventory rows x columns): all tables on the pages {spread(known)} "
               f"({len(tables) - len(known)} without a known size); the kinds' own tables {spread(own)}."]
     count = Counter()
-    for _, t in tables:
-        h = hint(t, pc["serial_ltr_sources"])[0]
+    for r, t in tables:
+        h = r["table_dirs"][str(t["k"])]
         count[f"hint {h}"] += 1
         for label, ok in (("mirror (label columns both sides, bilingual)", is_mirror(t)),
                           ("label columns both sides (any)", t.get("stub_both")), ("bilingual", t.get("bilingual")),

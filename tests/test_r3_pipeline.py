@@ -581,6 +581,16 @@ def test_r3_pick_listed_tables_and_pool_without_pages(pool, monkeypatch):
     assert r["reason"] == "listed: table 1" and r["n_tables"] == 2 and r["group"] == "joradp:A1999001"
     assert r["src"]["source_url"] == "u/A1999001" and r["src"]["issue"] == 1 and r["src"]["usage"] == "open"
     assert r["image"] == str(pool / "tables" / "r3" / "pages" / "joradp__A1999001_p0001.png")
+    assert r["table_dirs"] == {"0": "rtl", "1": "rtl"}
+    kinds = [["shape_a", "joradp", 9, "listed", {"tables": ["joradp__A1999001_p0001_t1"], "dir": "ltr"}]]
+    r = r3_pick.pick("rp", pick_cfg(kinds=kinds, sources=["joradp"]))[0]
+    assert r["table_dirs"] == {"0": "rtl", "1": "ltr"}
+    assert r["table_dir_why"]["1"][0] == "set by a person for the listed table (kind option dir): ltr"
+    assert r["table_dir_why"]["0"] == r3_pick.hint(r["table_inventory"]["0"])[1]
+    for bad in (["shape_a", "joradp", 9, "listed", {"tables": ["joradp__A1999001_p0001_t1"], "dir": "up"}],
+                ["shape_a", "joradp", 9, "rtl_spans", {"dir": "ltr"}]):
+        with pytest.raises(SystemExit):
+            r3_pick.pick("rp", pick_cfg(kinds=[bad], sources=["joradp"]))
     assert r3_pick.pick("rp", pick_cfg(kinds=[["shape_a", "joradp", 9, "listed", {"tables": ["joradp__x_t0"]}]],
                                        sources=["joradp"])) == []
     with pytest.raises(SystemExit):
