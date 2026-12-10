@@ -27,3 +27,11 @@ def test_card_counts_rows_tables_and_names_the_unchecked_rows():
     assert "| eval | 1 |" in text and "| train | 2 |" in text
     assert "| model+machine_check | 2 |" in text and "| sama | 1 |" in text
     assert "split: eval, path: data/eval-*.parquet" in text and "no person looked at the row" in text
+
+
+def test_one_split_puts_every_row_in_train_and_keeps_the_request_split(tmp_path):
+    r = r3_hf_push.one_split(row(2, "eval"))
+    assert r["split"] == "train" and r["request_split"] == "eval"
+    (tmp_path / "images").mkdir()
+    (tmp_path / "images" / "R3_2.png").write_bytes(b"png")
+    assert json.loads(r3_hf_push.record(r, tmp_path)["meta"])["request_split"] == "eval"
