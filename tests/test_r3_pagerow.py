@@ -412,7 +412,7 @@ def test_page_text_check_in_the_export_report_collect_and_label(data, tmp_path, 
     db = DB(common.batch_dir("b") / "tables.db")
     assert pt.save_text(db, "PP", "عنوان اولي\n\n[[TABLE 1]]", "A") == []
     db.c.close()
-    set_rows(data, machine_confirmed=True, page_text_check=True)
+    set_rows(data, machine_confirmed=True, page_text_check=True, page_text_unsettled="hold")
     out, m, rows = export(data, tmp_path)
     assert sorted(rows) == ["R3_PK", "R3_PP"]
     k = rows["R3_PK"]
